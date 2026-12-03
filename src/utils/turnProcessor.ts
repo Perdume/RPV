@@ -812,7 +812,7 @@ export class TurnProcessor {
       if (intent.action !== 'ATTACK' || intent.failed) continue;
       for (const targetId of intent.targets) {
         const target = this.findPlayer(targetId);
-        if (target && target !== player) ctx.addAttack(player, target, { extra: false });
+        if (target && (target !== player || intent.selfAttack)) ctx.addAttack(player, target, { extra: false });
       }
     }
     ctx.attacks.push(...extras);

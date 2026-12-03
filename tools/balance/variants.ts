@@ -1,7 +1,6 @@
 // 밸런스 조정안 검증용 변형: 능력 클래스의 메서드를 실행 중에만 바꿔 끼운다 (원본 코드는 그대로).
 import { LiveToDie } from '../../src/abilities/LiveToDie';
 import { DiscordDissonance } from '../../src/abilities/DiscordDissonance';
-import { SuppressedFreedom } from '../../src/abilities/SuppressedFreedom';
 import { PainfulMemory } from '../../src/abilities/PainfulMemory';
 import { GhostSummoning } from '../../src/abilities/GhostSummoning';
 import { RisingAshes } from '../../src/abilities/RisingAshes';
@@ -47,19 +46,6 @@ export const VARIANTS: Record<string, { description: string; apply: Patch }> = {
         const forced = this.forcedPassiveTurn === ctx.turn;
         if (!forced && ctx.turn - this.lastPassiveTurn <= 3) return;
         original.call(this, ctx, owner);
-      };
-    }
-  },
-  // 억압된 자유: 끌어온 공격 수만큼 이번 턴 받는 피해 감소
-  suppressed_absorb: {
-    description: '억압된 자유: 변경한 플레이어 수만큼 받는 피해 감소',
-    apply: () => {
-      const original = SuppressedFreedom.prototype.activate;
-      SuppressedFreedom.prototype.activate = async function (this: any, ctx: TurnContext, use: AbilityUse) {
-        const before = ctx.alive().filter(p => p !== use.user && ['DEFEND', 'EVADE'].includes(ctx.actionOf(p))).length;
-        const result = await original.call(this, ctx, use);
-        if (before > 0) ctx.applyStatus(null, use.user, 'taken_damage_reduction', before);
-        return result;
       };
     }
   },

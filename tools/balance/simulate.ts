@@ -135,7 +135,6 @@ class Bot {
         const doom = statuses.getStacks(me.id, 'doom_sign');
         if (doom < 3 && me.hp > 3) action = canDefend && this.chance(0.5) ? 'DEFEND' : 'PASS'; // 징조를 모은다
       }
-      if (abilityId === 'suppressedFreedom' && canDefend) action = 'DEFEND';
     }
     const revenge = this.lastAttackers.map(id => others.find(o => o.id === id)).filter((p): p is Player => !!p);
     let target = (revenge.length > 0 && this.chance(this.profile.revenge) ? this.pick(revenge) : this.pick(others))!;

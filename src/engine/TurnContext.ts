@@ -50,6 +50,7 @@ export interface Intent {
   targets: number[];               // 공격 타겟 번호 (첫 번째가 전체 로그상 타겟)
   failed: boolean;                 // 행동 실패 (Failed!)
   responded: boolean;              // 이번 턴 입력이 있었는지 (false = 무응답, 패스를 고른 미행동과 구분)
+  selfAttack?: boolean;            // 능력으로 자기 자신을 공격하게 됨 (억압된 자유)
 }
 
 // 이번 턴 능력 사용
@@ -341,6 +342,14 @@ export class TurnContext {
     const intent = this.intentOf(target);
     intent.action = action;
     intent.targets = action === 'ATTACK' ? [...targets] : [];
+    intent.selfAttack = false;
+    return true;
+  }
+
+  // 자기 자신을 공격한 것으로 변경 (기본 행동의 공격은 원래 자신을 타겟으로 할 수 없음)
+  makeSelfAttack(source: Player | null, target: Player, label: string): boolean {
+    if (!this.changeAction(source, target, 'ATTACK', [target.id], label)) return false;
+    this.intentOf(target).selfAttack = true;
     return true;
   }
 
