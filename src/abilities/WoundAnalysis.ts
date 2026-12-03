@@ -1,88 +1,51 @@
-import { BaseAbility } from './BaseAbility';
-import { AbilityContext, Player, ModifiableEvent, AttackEvent } from '../types/game.types';
+import { BaseAbility, ActivationResult } from './BaseAbility';
+import { Player } from '../types/game.types';
+import { TurnContext, AbilityUse, Attack, PRIORITY } from '../engine/TurnContext';
 
+// 상처 파악 (공격형) 3/3회
+// 사용 조건: 없음
+// 패시브: 공격 성공시 타겟에게 균열이 있다면 균열을 1회 부여합니다.
+// 효과: 이번 턴 이하의 효과를 얻습니다.
+// - 공격 성공시 균열을 부여합니다.
+// - 자신에게 균열이 있다면, 균열을 1 얻고 가하는 피해가 1 증가합니다.
+// - 자신이 균열로 피해를 받았다면, 체력을 1 회복합니다.
 export class WoundAnalysis extends BaseAbility {
+  private activeTurn: number | null = null;
+
   constructor() {
-    super('woundAnalysis', '상처 파악', '균열과 상호작용하는 능력입니다.', 0, 3);
+    super('woundAnalysis', '상처 파악', '이번 턴 공격 성공시 균열을 부여하고, 자신의 균열에 따라 피해 증가 / 회복을 얻습니다.', 0, 3);
+    this.priority = PRIORITY.NORMAL;
   }
 
-  async execute(context: AbilityContext, parameters: Record<string, any> = {}): Promise<{ success: boolean; message: string; damage?: number; heal?: number; death?: boolean; target?: number }> {
-    // 이번 턴 효과 적용
-    this.setTurn('crack_on_attack', true, context.currentTurn);
-    this.setTurn('crack_damage_boost', true, context.currentTurn);
-    this.setTurn('crack_heal', true, context.currentTurn);
+  async activate(ctx: TurnContext, use: AbilityUse): Promise<ActivationResult> {
+    const user = use.user;
+    this.activeTurn = ctx.turn;
 
-    return {
-      success: true,
-      message: `${context.player.name}이(가) 상처 파악을 발동합니다!`,
-      target: context.player.id
-    };
+    if (ctx.statusEffects.hasStatusEffect(user.id, 'crack')) {
+      ctx.applyStatus(null, user, 'crack', 1);
+      ctx.applyStatus(null, user, 'dealt_damage_increase', 1);
+      return `${this.name}: 균열을 1 얻고 이번 턴 가하는 피해가 1 증가합니다.`;
+    }
+    return `${this.name}: 이번 턴 공격 성공시 균열을 부여합니다.`;
   }
 
-  // 패시브: 공격 성공시 타겟에게 균열이 있다면 균열 1 추가
-  async onAfterAttack(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getCurrentTurn();
-    const data = event.data as AttackEvent;
-    if (this.getTurn('crack_on_attack', currentTurn) && data.attacker === this.ownerId && data.attackSuccess) {
-      const target = data.targetPlayer;
-      if (target) {
-        // 타겟에게 균열이 있는지 확인
-        const hasCrack = target.statusEffects.some((effect: any) => effect.id === 'crack');
-        if (hasCrack) {
-          // 균열 1 추가 (최대 3개까지만)
-          const crackEffect = target.statusEffects.find((effect: any) => effect.id === 'crack');
-          if (crackEffect && crackEffect.stacks < 3) {
-            crackEffect.stacks = Math.min(crackEffect.stacks + 1, 3);
-            console.log(`[상처 파악] ${target.name}에게 균열 1 추가: ${crackEffect.stacks}`);
-          }
-        }
-      }
+  onAttackResolved(ctx: TurnContext, owner: Player, attack: Attack): void {
+    if (attack.attacker !== owner || attack.outcome !== 'hit') return;
+
+    const targetHadCrack = ctx.statusEffects.hasStatusEffect(attack.target.id, 'crack');
+    if (this.activeTurn === ctx.turn) {
+      ctx.applyStatus(owner, attack.target, 'crack', 1, 'now', this.name);
+    }
+    if (targetHadCrack) {
+      ctx.applyStatus(owner, attack.target, 'crack', 1, 'now', `${this.name} 패시브`);
     }
   }
 
-  // 패시브: 자신에게 균열이 있다면 균열 1 얻고 가하는 피해 1 증가
-  async onBeforeAttack(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getCurrentTurn();
-    const data = event.data as AttackEvent;
-    if (this.getTurn('crack_damage_boost', currentTurn) && data.attacker === this.ownerId) {
-      const attacker = this.getOwnerPlayer();
-      if (attacker) {
-        const hasCrack = attacker.statusEffects.some((effect: any) => effect.id === 'crack');
-        if (hasCrack) {
-          // 균열 1 추가
-          const crackEffect = attacker.statusEffects.find((effect: any) => effect.id === 'crack');
-          if (crackEffect) {
-            crackEffect.stacks = Math.min(crackEffect.stacks + 1, 3);
-          }
-          
-          // 가하는 피해 1 증가
-          data.newDamage = (data.newDamage || data.damage) + 1;
-          event.modified = true;
-          
-          console.log(`[상처 파악] ${attacker.name} 균열로 피해 증가: ${data.newDamage}`);
-        }
-      }
+  onTurnFinish(ctx: TurnContext, owner: Player): void {
+    if (this.activeTurn !== ctx.turn) return;
+    const tookCrackDamage = ctx.statusDamage.some(record => record.player === owner && record.source === '균열' && record.amount > 0);
+    if (tookCrackDamage) {
+      ctx.heal(owner, 1, this.name);
     }
   }
-
-  // 패시브: 자신이 균열로 피해를 받았다면 체력 1 회복
-  async onAfterDamage(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getCurrentTurn();
-    const data = event.data as AttackEvent;
-    if (this.getTurn('crack_heal', currentTurn) && data.target !== null && data.target === this.ownerId && data.damage > 0) {
-      const target = this.getOwnerPlayer();
-      if (target) {
-        // 균열로 인한 피해인지 확인 (간단히 균열이 있는 상태에서 피해를 받으면)
-        const hasCrack = target.statusEffects.some((effect: any) => effect.id === 'crack');
-        if (hasCrack) {
-          target.hp = Math.min(target.maxHp, target.hp + 1);
-          console.log(`[상처 파악] ${target.name} 균열 피해로 체력 1 회복: ${target.hp}`);
-        }
-      }
-    }
-  }
-
-  private getCurrentTurn(): number {
-    return (this.getSession('current_turn') as number) || 0;
-  }
-} 
+}

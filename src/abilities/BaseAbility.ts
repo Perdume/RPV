@@ -3,6 +3,11 @@ import { AbilityManager } from './AbilityManager';
 import { DataManager } from '../utils/DataManager';
 import { StatusEffectManager } from '../utils/StatusEffectManager';
 import { VariableSchema, schemas } from '../types/game.types';
+import { ACTION_LABEL } from '../engine/TurnContext';
+import type { TurnContext, AbilityUse, Attack, BasicActionType } from '../engine/TurnContext';
+
+// activate 결과: 문자열은 성공 메시지, { rejected }는 사용 실패 (사용 횟수 소모 없음)
+export type ActivationResult = string | { rejected: string } | void;
 
 // 변수 타입 정의
 interface AbilityVariable<T = any> {
@@ -39,7 +44,14 @@ export abstract class BaseAbility implements Ability {
   protected abilityManager: AbilityManager | null = null;
   
   // 🆕 확장된 속성들
-  priority: number = 0; // 기본 우선순위
+  priority: number = 0; // 기본 우선순위 (턴 처리에서 능력 발동 순서: 높을수록 먼저)
+
+  // === 턴 처리 설정 ===
+  startUses: number;                 // 게임 시작 시 사용 가능 횟수 (예: "1/2회"의 1)
+  unlimited: boolean = false;        // 사용 횟수 무제한
+  usableWhileSealed: boolean = false; // 능력 봉인 상태에서도 사용 가능
+  activeWhileOwnerDead: boolean = false; // 주인이 탈락해도 패시브가 동작
+  autoAssignNumber: number | null = null; // 이 번호의 플레이어에게 자동 배정 (심판자: 0번)
   executionTime: number = 0; // 실행 시간 추적
   errorCount: number = 0; // 에러 발생 횟수
   lastExecutionTime: number = 0; // 마지막 실행 시간
@@ -77,6 +89,87 @@ export abstract class BaseAbility implements Ability {
     this.description = description;
     this.maxCooldown = maxCooldown;
     this.maxUses = maxUses;
+    this.startUses = maxUses;
+  }
+
+  // === 턴 처리 훅 (능력별 규칙은 여기서 구현) ===
+  // 호출 순서: onTurnBegin → (능력 사용) checkRequirement / activate → onAbilitiesResolved
+  //   → 공격 처리마다 onAttackResolved → onBeforeDamage → (피해 적용, 턴 종료 상태이상)
+  //   → preventElimination → onTurnFinish
+
+  // 이 턴의 주인 플레이어 (번호가 교체되어도 주인을 따라감)
+  protected ownerIn(ctx: TurnContext): Player | undefined {
+    return ctx.byId(this.ownerId ?? undefined);
+  }
+
+  // 자신의 능력이 아니어도 이번 턴 사용할 수 있는지 (초반 보호로 얻은 운명 교차 등)
+  isGrantedTemporarily(ctx: TurnContext, player: Player): boolean {
+    return false;
+  }
+
+  // 사용 횟수를 소모하지 않는 사용인지 (죽은 척 재사용 등)
+  isFreeUse(ctx: TurnContext, user: Player): boolean {
+    return false;
+  }
+
+  // 탈락 상태에서도 능력을 사용할 수 있는지 (죽은 척)
+  usableWhileDead(ctx: TurnContext, owner: Player): boolean {
+    return false;
+  }
+
+  // 사용 조건 확인: 만족하지 않으면 이유를 반환 (사용 횟수 소모 없음)
+  checkRequirement(ctx: TurnContext, use: AbilityUse): string | null {
+    return null;
+  }
+
+  // 능력 효과. 기본 구현은 예전 execute() 방식 능력을 그대로 실행한다.
+  async activate(ctx: TurnContext, use: AbilityUse): Promise<ActivationResult> {
+    if (!this.abilityManager) return { rejected: '능력 관리자가 없습니다.' };
+    const result = await this.abilityManager.executeAbility(use.user.id, this.id, use.targets, {
+      targetId: use.targets[0],
+      additionalTargets: use.targets.slice(1),
+      input: use.input
+    });
+    if (!result.success) return { rejected: result.message };
+    const target = ctx.byId(result.target) ?? use.user;
+    if (result.damage) ctx.dealDamage(use.user, target, result.damage, this.name);
+    if (result.heal) ctx.heal(target, result.heal, this.name, { source: use.user });
+    return result.message;
+  }
+
+  onTurnBegin(ctx: TurnContext, owner: Player): void {}
+  onAbilitiesResolved(ctx: TurnContext, owner: Player): void {}
+  onAttackResolved(ctx: TurnContext, owner: Player, attack: Attack): void {}
+  onBeforeDamage(ctx: TurnContext, owner: Player): void {}
+  onAffectedByAbility(ctx: TurnContext, owner: Player, source: Player): void {}
+  // 턴 종료 시 체력이 0 이하일 때: true를 반환하면 탈락하지 않음
+  preventElimination(ctx: TurnContext, owner: Player): boolean {
+    return false;
+  }
+  onTurnFinish(ctx: TurnContext, owner: Player): void {}
+
+  // 이번 턴 이 능력을 사용했는지
+  protected usedThisTurn(ctx: TurnContext, owner: Player): boolean {
+    const use = ctx.useOf(owner);
+    return !!use && use.ability === this && use.state === 'activated';
+  }
+
+  // 특정 기본 행동을 요구하는 능력의 공통 조건
+  protected requireAction(ctx: TurnContext, use: AbilityUse, action: BasicActionType): string | null {
+    return ctx.actionOf(use.user) === action ? null : `${ACTION_LABEL[action]} 행동을 해야 합니다.`;
+  }
+
+  // 사용 가능 횟수를 최대치로 재충전
+  protected refillUses(ctx: TurnContext, owner: Player): void {
+    ctx.gainUses(owner, owner.maxAbilityUses, this.name);
+  }
+
+  // 다른 대상 하나를 요구하는 능력의 공통 조건
+  protected requireOtherTarget(ctx: TurnContext, use: AbilityUse): string | null {
+    const target = ctx.byId(use.targets[0]);
+    if (!ctx.isAlive(target)) return '대상을 지정해야 합니다.';
+    if (target === use.user) return '자신 이외의 대상을 지정해야 합니다.';
+    return null;
   }
 
   // 능력 주인 설정

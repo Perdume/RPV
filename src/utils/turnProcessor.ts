@@ -15,6 +15,17 @@ import { AbilityManager } from '../abilities/AbilityManager';
 import { StatusEffectManager, formatStatusEffect } from './StatusEffectManager';
 import { DataManager } from './DataManager';
 import { GameLogger } from './GameLogger';
+import { BaseAbility } from '../abilities/BaseAbility';
+import {
+  TurnContext,
+  Attack,
+  AbilityUse,
+  BasicActionType,
+  SealableAction,
+  SEAL_EFFECT,
+  ACTION_LABEL,
+  FATE_CROSS_TURN_FLAG
+} from '../engine/TurnContext';
 
 // 위키 규칙 (https://github.com/Perdume/Numbers-game/wiki/규칙)
 export const DEATH_ZONE_INTERVAL = 5;          // 데스존: 매 5턴마다 최대 체력 1 감소
@@ -30,11 +41,10 @@ export const EXTREME_MAX_SURVIVORS = 5;        // 극한: 생존한 플레이어
 // 초반 보호 선택지 2로 교체할 수 있는 특수형 능력 (운명 교차, 심판자 제외)
 export const EARLY_PROTECTION_ABILITY_IDS = ['risingAshes', 'annihilation', 'playingDead'];
 
-const FATE_CROSS_ABILITY_IDS = new Set(['fateCross', 'fateExchange']);
 const BASIC_ACTION_TYPES = new Set<ActionType>(['ATTACK', 'DEFEND', 'EVADE', 'PASS']);
 
 // 플레이어 customFlags 키 (번호가 교체되어도 플레이어를 따라감)
-export const FATE_CROSS_TURN_FLAG = 'fateCrossTurn'; // 초반 보호로 운명 교차를 쓸 수 있는 턴
+export { FATE_CROSS_TURN_FLAG };
 const EARLY_PROTECTION_OFFERED_FLAG = 'earlyProtectionOffered';
 
 export type EarlyProtectionChoice =
@@ -62,7 +72,7 @@ export class TurnProcessor {
   private currentTurnNumber: number = 0;
   private turnLogs: string[] = [];
   private isExtremeActive: boolean = false; // 극한 (턴 시작 시 판정)
-  private blockedDefenders: Set<Player> = new Set(); // 이번 턴 방어로 공격을 이미 1회 막은 플레이어
+  private randomSource: () => number; // 확률 판정 (테스트에서 교체 가능)
 
   // 🆕 확장된 속성들
   private performanceMetrics: {
@@ -87,8 +97,9 @@ export class TurnProcessor {
     gameState: GameState,
     eventSystem: EventSystem,
     abilityManager?: AbilityManager,
-    options?: { debug?: boolean }
+    options?: { debug?: boolean; random?: () => number }
   ) {
+    this.randomSource = options?.random ?? (() => Math.random());
     this.gameState = gameState;
     this.eventSystem = eventSystem;
     this.debugLogs = [];
@@ -206,14 +217,6 @@ export class TurnProcessor {
 
       // 상태이상 턴 시작 처리 (시작하는 턴 번호 기준, 예약된 상태이상 포함)
       this.statusEffectManager.processTurnStart(this.gameState.currentTurn + 1);
-
-      // 상태이상 턴 시작 효과 처리
-      for (const player of this.gameState.players) {
-        const effects = this.statusEffectManager.getPlayerStatusEffects(player.id);
-        for (const effect of effects) {
-          await this.applyStatusEffectTurnStart(player, effect);
-        }
-      }
     } catch (error) {
       this.handleError('턴 시작 효과 처리', error);
     }
@@ -224,48 +227,8 @@ export class TurnProcessor {
     try {
       // 상태이상 턴 종료 처리 (지속시간 감소와 만료 제거 포함)
       this.statusEffectManager.processTurnEnd(this.gameState.currentTurn);
-
-      // 상태이상 턴 종료 효과 처리
-      for (const player of this.gameState.players) {
-        const effects = this.statusEffectManager.getPlayerStatusEffects(player.id);
-        for (const effect of effects) {
-          await this.applyStatusEffectTurnEnd(player, effect);
-        }
-      }
     } catch (error) {
       this.handleError('턴 종료 효과 처리', error);
-    }
-  }
-
-  // 🆕 상태이상 턴 시작 효과 적용
-  private async applyStatusEffectTurnStart(player: Player, effect: StatusEffect): Promise<void> {
-    switch (effect.id) {
-      case 'damage_reduction':
-        // 가하는 피해 감소 효과
-        this.debug(`[상태이상] ${player.name} 가하는 피해 감소 효과 적용`);
-        break;
-      case 'damage_increase':
-        // 받는 피해 증가 효과
-        this.debug(`[상태이상] ${player.name} 받는 피해 증가 효과 적용`);
-        break;
-      case 'will_loss':
-        // 전의 상실 효과
-        this.debug(`[상태이상] ${player.name} 전의 상실 효과 적용`);
-        break;
-    }
-  }
-
-  // 🆕 상태이상 턴 종료 효과 적용
-  private async applyStatusEffectTurnEnd(player: Player, effect: StatusEffect): Promise<void> {
-    switch (effect.id) {
-      case 'crack':
-        // 균열 효과
-        this.debug(`[상태이상] ${player.name} 균열 효과 처리`);
-        break;
-      case 'doom_sign':
-        // 파멸의 징조 효과
-        this.debug(`[상태이상] ${player.name} 파멸의 징조 효과 처리`);
-        break;
     }
   }
 
@@ -452,6 +415,19 @@ export class TurnProcessor {
       debuggerPlayer.ability = 'debug';
       this.debug(`[능력 할당] ${debuggerPlayer.name}에게 Debug 능력을 할당했습니다.`);
     }
+
+    // 특정 번호에 자동 배정되는 능력 (심판자: 0번)
+    for (const ability of this.abilityManager.getAllAbilities()) {
+      const number = (ability as BaseAbility).autoAssignNumber;
+      if (number === null || number === undefined) continue;
+      const player = this.findPlayer(number);
+      if (!player || this.abilityManager.getPlayerAbility(player.id)) continue;
+      const assignedId = this.abilityManager.assignAbility(player.id, ability.id);
+      if (assignedId) {
+        player.abilityId = assignedId;
+        player.ability = ability.name;
+      }
+    }
   }
 
   // 턴 처리 전 백업
@@ -527,7 +503,6 @@ export class TurnProcessor {
     const turnNumber = this.gameState.currentTurn + 1;
     this.turnLogs = logs;
     this.currentTurnNumber = turnNumber;
-    this.blockedDefenders.clear();
 
     this.debug(`[턴 시작] ${turnNumber}턴이 시작됩니다.`);
 
@@ -542,51 +517,89 @@ export class TurnProcessor {
       logs.push('[극한] 종막에 수렴한 함수: 모든 생존자가 균열을 1 얻으며, 체력을 회복할 수 없고 회피 카운트가 감소하지 않습니다.');
     }
 
-    // 턴 시작 시 플래그 초기화, 이번 턴 기본 행동 기록 (입력이 없으면 패스)
-    const basicActionTypes = this.collectBasicActionTypes(actions);
+    this.syncAbilityUses();
     for (const player of this.gameState.players) {
       player.wasAttacked = false;
       player.hasDefended = false;
-      player.actionType = basicActionTypes.get(player.id) ?? 'PASS';
     }
 
-    // 1. 턴 시작 이벤트
+    // 1. 턴 시작 이벤트 (예약된 상태이상 적용, 극한 균열)
     await this.emitTurnStartEvent();
 
-    // 2. 운명 교차: 턴 처리를 시작하기 전에 번호 교체
-    this.processFateCross(actions, logs);
+    const ctx = new TurnContext({
+      turn: turnNumber,
+      players: this.gameState.players,
+      logs,
+      statusEffects: this.statusEffectManager,
+      isExtreme: this.isExtremeActive,
+      random: () => this.random(),
+      abilityOf: player => this.abilityManager.getPlayerAbility(player.id),
+      swapNumbers: (a, b) => this.swapPlayerNumbers(a, b),
+      baseEvadeChance: player => this.calculateEvadeChance(player)
+    });
+    const participants = this.gameState.players.filter(p => p.status !== PlayerStatus.DEAD);
 
-    // 3. 집중 공격 판정
-    await this.checkFocusAttack(actions, turnNumber, logs);
+    // 2. 기본 행동 (봉인된 행동은 패스)
+    this.buildIntents(ctx, actions);
 
-    // 4. 액션 처리
-    await this.processActions(actions, logs);
+    // 3. 턴 시작 패시브
+    this.forEachAbility(ctx, (ability, owner) => ability.onTurnBegin(ctx, owner));
 
-    // 5. 회피 카운트 증감
-    this.updateEvadeCounts(logs);
+    // 4. 능력 사용 (우선순위 순)
+    await this.processAbilityUses(ctx, actions);
+    this.forEachAbility(ctx, (ability, owner) => ability.onAbilitiesResolved(ctx, owner));
 
-    // 6. 게임 상태 업데이트
+    // 5. 공격 목록 확정, 집중 공격 판정
+    this.buildBasicAttacks(ctx);
+    await this.checkFocusAttack(ctx, turnNumber, logs);
+
+    // 6. 방어 / 회피 선언, 공격 처리
+    this.processDeclarations(ctx);
+    await this.resolveAttacks(ctx);
+
+    // 7. 피해 합산 및 적용, 회복
+    this.forEachAbility(ctx, (ability, owner) => ability.onBeforeDamage(ctx, owner));
+    this.applyDamage(ctx);
+    ctx.flushHeals();
+
+    // 8. 회피 카운트 증감
+    for (const player of this.gameState.players) {
+      player.actionType = ctx.actionOf(player);
+    }
+    this.updateEvadeCounts(ctx, logs);
+
+    // 9. 게임 상태 업데이트, 턴 종료 이벤트 (퍼펙트 가드, 상태이상 턴 종료 처리)
     const isDeathZone = turnNumber >= DEATH_ZONE_INTERVAL;
     this.updateGameState(turnNumber, logs, isDeathZone);
-
-    // 7. 턴 종료 이벤트 (퍼펙트 가드, 상태이상 턴 종료 처리)
+    ctx.captureEmphasis();
     await this.emitTurnEndEvent();
     logs.push(...this.statusEffectManager.drainLogs());
+    for (const record of this.statusEffectManager.drainStatusDamage()) {
+      const player = this.findPlayer(record.playerId);
+      if (!player) continue;
+      ctx.statusDamage.push({ player, amount: record.amount, source: record.source });
+      ctx.recordDamageTaken(player, record.amount);
+    }
 
-    // 8. 데스존
+    // 10. 데스존, 탈락 판정, 턴 종료 패시브
     this.applyDeathZone(turnNumber, logs);
+    await this.resolveEliminations(ctx);
+    this.forEachAbility(ctx, (ability, owner) => ability.onTurnFinish(ctx, owner));
+    await this.resolveEliminations(ctx);
 
-    // 9. 상태이상·데스존 등으로 체력이 0 이하가 된 플레이어 처리
-    await this.resolvePendingDeaths(logs);
+    // 11. 전체 로그
+    const publicLog = ctx.buildPublicLog(participants);
+    logs.push('=== 전체 로그 ===', ...publicLog);
 
-    // 10. 상태이상 표시 갱신
+    // 12. 상태이상 표시 갱신, 다음 턴 봉인 표시
     this.syncPlayerStatusEffects();
     this.updateStatusEffects(logs);
+    this.syncSealFlags(turnNumber + 1);
 
-    // 11. 능력 쿨다운 업데이트
+    // 13. 능력 쿨다운 업데이트
     this.abilityManager.updateCooldowns();
 
-    // 12. 초반 보호 선택지
+    // 14. 초반 보호 선택지
     const earlyProtectionCandidates = this.findEarlyProtectionCandidates(turnNumber, logs);
 
     this.debug(`[턴 종료] ${turnNumber}턴이 종료됩니다.`);
@@ -597,68 +610,410 @@ export class TurnProcessor {
       logs,
       players: this.gameState.players,
       isDeathZone,
-      earlyProtectionCandidates
+      earlyProtectionCandidates,
+      publicLog
     };
   }
 
-  // 플레이어별 이번 턴 기본 행동 (공격/방어/회피/패스)
-  private collectBasicActionTypes(actions: PlayerAction[]): Map<number, ActionType> {
-    const actionTypes = new Map<number, ActionType>();
-    for (const action of actions) {
-      if (BASIC_ACTION_TYPES.has(action.actionType) && !actionTypes.has(action.playerId)) {
-        actionTypes.set(action.playerId, action.actionType);
+  private random(): number {
+    return this.randomSource();
+  }
+
+  // 할당된 능력에 맞춰 최대 사용 횟수 동기화 (무제한 능력은 -1)
+  private syncAbilityUses(): void {
+    for (const [playerId, ability] of this.abilityManager.getAssignedAbilities()) {
+      const player = this.findPlayer(playerId);
+      if (!player) continue;
+      if (ability.unlimited) {
+        player.abilityUses = -1;
+        player.maxAbilityUses = -1;
+      } else {
+        player.maxAbilityUses = ability.maxUses;
       }
     }
-    return actionTypes;
   }
 
-  private isFateCrossAction(action: PlayerAction): boolean {
-    return action.actionType === 'ABILITY' && !!action.abilityId && FATE_CROSS_ABILITY_IDS.has(action.abilityId);
+  // 할당된 능력에 훅 호출 (우선순위 순, 비활성 능력과 탈락한 주인의 능력 제외)
+  private forEachAbility(ctx: TurnContext, callback: (ability: BaseAbility, owner: Player) => void): void {
+    const entries = this.abilityManager.getAssignedAbilities()
+      .map(([, ability]) => ability)
+      .sort((a, b) => b.priority - a.priority);
+    for (const ability of entries) {
+      if (!ability.isActive) continue;
+      const owner = ctx.byId(ability.getOwner() ?? undefined);
+      if (!owner) continue;
+      if (owner.status === PlayerStatus.DEAD && !ability.activeWhileOwnerDead) continue;
+      try {
+        callback(ability, owner);
+      } catch (error) {
+        this.handleError(`능력 ${ability.id}`, error);
+      }
+    }
   }
 
-  // 운명 교차: 즉시 대상 플레이어와 번호가 교체되며, 행동은 변화시키지 않음
-  private processFateCross(actions: PlayerAction[], logs: string[]): void {
+  private isActionSealed(player: Player, action: SealableAction): boolean {
+    if (action === 'DEFEND' && player.isDefenseSealed) return true;
+    return this.statusEffectManager.hasStatusEffect(player.id, SEAL_EFFECT[action]);
+  }
+
+  private isAbilitySealed(player: Player): boolean {
+    return player.isAbilitySealed || this.statusEffectManager.hasStatusEffect(player.id, 'ability_seal');
+  }
+
+  // 플레이어별 기본 행동 (입력이 없으면 패스, 봉인된 행동은 할 수 없음)
+  private buildIntents(ctx: TurnContext, actions: PlayerAction[]): void {
+    for (const player of this.gameState.players) {
+      ctx.intentOf(player);
+    }
+    // 행동이든 능력이든 입력이 하나라도 있으면 응답한 것 (없으면 무응답)
     for (const action of actions) {
-      if (!this.isFateCrossAction(action)) continue;
-
       const player = this.findPlayer(action.playerId);
-      if (!player || player.status === PlayerStatus.DEAD) continue;
+      if (player) ctx.intentOf(player).responded = true;
+    }
 
-      const flags = this.getFlags(player);
-      const isEarlyProtectionGrant = flags.get(FATE_CROSS_TURN_FLAG) === this.currentTurnNumber;
-      const ownAbilityId = this.abilityManager.getPlayerAbility(player.id)?.id;
-      const ownsFateCross = ownAbilityId !== undefined && FATE_CROSS_ABILITY_IDS.has(ownAbilityId);
+    const seen = new Set<Player>();
+    for (const action of actions) {
+      if (!BASIC_ACTION_TYPES.has(action.actionType)) continue;
+      const player = this.findPlayer(action.playerId);
+      if (!player || player.status === PlayerStatus.DEAD || seen.has(player)) continue;
+      seen.add(player);
 
-      if (!isEarlyProtectionGrant && !ownsFateCross) {
-        logs.push(`${player.name}: 운명 교차를 사용할 수 없습니다.`);
+      const type = action.actionType as BasicActionType;
+      if (type !== 'PASS' && this.isActionSealed(player, type)) {
+        ctx.log(`${player.name}의 ${ACTION_LABEL[type]} 행동이 봉인되어 행동할 수 없습니다.`);
         continue;
       }
-      if (!isEarlyProtectionGrant && player.abilityUses <= 0) {
-        logs.push(`${player.name}: 남은 능력 사용 횟수가 없습니다.`);
+      if (type === 'ATTACK' && (action.targetId === player.id || !this.findPlayer(action.targetId))) {
+        ctx.log(`${player.name}의 공격 타겟이 올바르지 않습니다.`);
+        continue;
+      }
+      const intent = ctx.intentOf(player);
+      const targets = type === 'ATTACK' ? [action.targetId] : [];
+      intent.declaredAction = type;
+      intent.action = type;
+      intent.declaredTargets = targets;
+      intent.targets = [...targets];
+    }
+  }
+
+  // 능력 입력을 실행할 능력, 대상, 추가 입력으로 해석
+  private resolveAbilityRequest(action: PlayerAction): { abilityId?: string; targets: number[]; input: string } | null {
+    // 로그 형식 텍스트 입력 지원: "<id> -> <id>, <?>"
+    if (action.abilityId?.includes('->')) {
+      const [, right = ''] = action.abilityId.split('->');
+      const parts = right.split(',').map(part => part.trim()).filter(Boolean);
+      const targets = parts.filter(part => /^\d+$/.test(part)).map(Number);
+      const input = parts.filter(part => !/^\d+$/.test(part)).join(', ');
+      return { targets, input };
+    }
+
+    const input = action.abilityInput?.trim() ?? '';
+    const inputNumbers = input.split(/[\s,]+/).filter(part => /^\d+$/.test(part)).map(Number);
+    const targets = [
+      ...(action.untargeted ? [] : [action.targetId]),
+      ...(action.additionalTargets ?? []),
+      ...inputNumbers
+    ];
+    return { abilityId: action.abilityId, targets: [...new Set(targets)], input };
+  }
+
+  // 능력 사용 처리: 사용 가능 여부 확인 → 우선순위 순으로 발동
+  private async processAbilityUses(ctx: TurnContext, actions: PlayerAction[]): Promise<void> {
+    for (const action of actions) {
+      if (action.actionType !== 'ABILITY') continue;
+      const user = this.findPlayer(action.playerId);
+      if (!user) continue;
+
+      const request = this.resolveAbilityRequest(action);
+      const ownAbility = this.abilityManager.getPlayerAbility(user.id);
+      const requestedId = request?.abilityId ? this.abilityManager.resolveAbilityId(request.abilityId) : ownAbility?.id;
+      if (!request || !requestedId) {
+        ctx.log(`${user.name}의 능력 사용이 실패했습니다. (능력 또는 입력이 없습니다)`);
         continue;
       }
 
-      const target = this.findPlayer(action.targetId);
-      if (!target || target === player || target.status === PlayerStatus.DEAD) {
-        logs.push(`${player.name}: 운명 교차 대상이 올바르지 않습니다.`);
-        continue;
-      }
-
-      const playerNumber = player.id;
-      const targetNumber = target.id;
-      this.swapPlayerNumbers(player, target, actions);
-
-      if (isEarlyProtectionGrant) {
-        flags.delete(FATE_CROSS_TURN_FLAG);
+      let ability: BaseAbility | undefined;
+      let free = false;
+      if (ownAbility && ownAbility.id === requestedId) {
+        ability = ownAbility;
       } else {
-        player.abilityUses--;
+        const granted = this.abilityManager.createAbility(requestedId);
+        if (granted && granted.isGrantedTemporarily(ctx, user)) {
+          granted.transferOwner(user.id);
+          ability = granted;
+          free = true;
+        }
       }
-      logs.push(`[운명 교차] ${player.name}과(와) ${target.name}의 번호가 교체되었습니다. (${playerNumber} ↔ ${targetNumber})`);
+      if (!ability) {
+        const name = this.abilityManager.getAbility(requestedId)?.name ?? requestedId;
+        ctx.log(`${user.name}: ${name}을(를) 사용할 수 없습니다.`);
+        continue;
+      }
+
+      if (user.status === PlayerStatus.DEAD && !ability.usableWhileDead(ctx, user)) continue;
+      free = free || ability.isFreeUse(ctx, user);
+      if (!free && this.isAbilitySealed(user) && !ability.usableWhileSealed) {
+        ctx.log(`${user.name}: 능력이 봉인되어 사용할 수 없습니다.`);
+        continue;
+      }
+      if (!free && !ability.unlimited && user.abilityUses <= 0) {
+        ctx.log(`${user.name}: 남은 능력 사용 횟수가 없습니다.`);
+        continue;
+      }
+
+      ctx.uses.push({ user, ability, targets: request.targets, input: request.input, free, state: 'pending' });
+    }
+
+    const ordered = [...ctx.uses].sort((a, b) => b.ability.priority - a.ability.priority);
+    for (const use of ordered) {
+      const { user, ability } = use;
+      try {
+        if (use.state === 'replaced') {
+          this.consumeUse(use);
+          continue;
+        }
+        if (use.state !== 'pending') continue;
+
+        const reason = ability.checkRequirement(ctx, use);
+        if (reason) {
+          use.state = 'rejected';
+          ctx.log(`${user.name}: ${ability.name} 사용 조건을 만족하지 않습니다. (${reason})`);
+          continue;
+        }
+
+        const result = await ability.activate(ctx, use);
+        if (result && typeof result === 'object') {
+          use.state = 'rejected';
+          ctx.log(`${user.name}: ${result.rejected}`);
+          continue;
+        }
+        use.state = 'activated';
+        this.consumeUse(use);
+        ctx.log(`${user.name}: ${result || `${ability.name}을(를) 사용합니다.`}`);
+      } catch (error) {
+        use.state = 'rejected';
+        this.handleError(`능력 ${ability.id} 사용`, error);
+        ctx.log(`${user.name}의 능력 사용 중 오류가 발생했습니다.`);
+      }
+    }
+  }
+
+  private consumeUse(use: AbilityUse): void {
+    if (use.free || use.ability.unlimited || use.user.abilityUses < 0) return;
+    use.user.abilityUses = Math.max(0, use.user.abilityUses - 1);
+  }
+
+  // 기본 행동의 공격을 공격 목록 앞에 둠 (능력으로 추가된 공격은 뒤에)
+  private buildBasicAttacks(ctx: TurnContext): void {
+    const extras = ctx.attacks.splice(0);
+    for (const player of this.gameState.players) {
+      if (player.status === PlayerStatus.DEAD) continue;
+      const intent = ctx.intentOf(player);
+      if (intent.action !== 'ATTACK' || intent.failed) continue;
+      for (const targetId of intent.targets) {
+        const target = this.findPlayer(targetId);
+        if (target && target !== player) ctx.addAttack(player, target, { extra: false });
+      }
+    }
+    ctx.attacks.push(...extras);
+  }
+
+  // 집중 공격: 3번째 턴부터, 한 턴에 3명 이상의 공격 타겟이 되면
+  // 이번 턴 "받는 피해 1 감소", 다음 턴 "가하는 피해 1 증가"
+  private async checkFocusAttack(ctx: TurnContext, turnNumber: number, logs: string[]): Promise<void> {
+    if (turnNumber < FOCUS_ATTACK_START_TURN) return;
+
+    const attackersByTarget = new Map<Player, Set<Player>>();
+    for (const attack of ctx.attacks) {
+      const attackers = attackersByTarget.get(attack.target) ?? new Set<Player>();
+      attackers.add(attack.attacker);
+      attackersByTarget.set(attack.target, attackers);
+    }
+
+    for (const [target, attackers] of attackersByTarget) {
+      if (target.status === PlayerStatus.DEAD || attackers.size < FOCUS_ATTACK_MIN_ATTACKERS) continue;
+
+      this.statusEffectManager.applyStatusEffect(target.id, 'taken_damage_reduction', 1, 1);
+      this.statusEffectManager.scheduleStatusEffect(target.id, 'dealt_damage_increase', turnNumber + 1, 1, 1);
+      logs.push(`[집중 공격] ${target.name}이(가) ${attackers.size}명의 공격 타겟이 되어 이번 턴 받는 피해가 1 감소하고, 다음 턴 가하는 피해가 1 증가합니다.`);
+
+      await this.emitEvent(GameEventType.FOCUS_ATTACK, { player: target.id, attackers: [...attackers].map(p => p.id), turn: turnNumber });
+    }
+  }
+
+  // 방어 / 회피 선언: 실패한 행동도 시도한 것으로 판정 (방어 게이지 감소, 회피 카운트 증가)
+  private processDeclarations(ctx: TurnContext): void {
+    for (const player of this.gameState.players) {
+      if (player.status === PlayerStatus.DEAD) continue;
+      const intent = ctx.intentOf(player);
+
+      if (intent.action === 'DEFEND') {
+        if (player.defenseGauge <= 0) {
+          ctx.log(`${player.name}의 방어게이지가 부족해 방어에 실패했습니다.`);
+          intent.failed = true;
+          continue;
+        }
+        player.defenseGauge--;
+        player.hasDefended = !intent.failed;
+      } else if (intent.action === 'EVADE') {
+        if (ctx.flags(player).noEvadeCountGain) continue;
+        player.evadeCount++;
+        ctx.log(`${player.name}의 회피카운트가 증가했습니다. (현재 회피카운트: ${player.evadeCount})`);
+      }
+    }
+  }
+
+  // 가하는 피해: 공격력 + 가하는 피해 증가 - 가하는 피해 감소 (최소 0), 혼선 등 배수 적용
+  private calculateDamage(ctx: TurnContext, attack: Attack): number {
+    if (attack.fixedDamage !== undefined) return attack.fixedDamage;
+    const attacker = attack.attacker;
+    const flags = ctx.flags(attacker);
+    const increase = this.statusEffectManager.getStacks(attacker.id, 'dealt_damage_increase');
+    const ignoreReduction = attack.ignoreDealtReduction || flags.ignoreDealtReduction;
+    const reduction = ignoreReduction ? 0 : this.statusEffectManager.getStacks(attacker.id, 'damage_reduction');
+    return Math.max(0, attacker.attack + increase - reduction) * flags.valueMultiplier;
+  }
+
+  private async resolveAttacks(ctx: TurnContext): Promise<void> {
+    const blocksUsed = new Map<Player, number>();
+
+    for (const attack of ctx.attacks) {
+      const { attacker } = attack;
+      if (attacker.status === PlayerStatus.DEAD && !attacker.isGhost) {
+        attack.outcome = 'cancelled';
+        continue;
+      }
+
+      const event = await this.emitEvent(GameEventType.BEFORE_ATTACK, {
+        attacker: attacker.id,
+        target: attack.target.id,
+        damage: this.calculateDamage(ctx, attack),
+        attackerPlayer: attacker,
+        targetPlayer: attack.target
+      });
+      const data = event.data as AttackEvent;
+      if (event.cancelled || data.attackSuccess === false) {
+        attack.outcome = 'cancelled';
+        ctx.log(`${attacker.name}의 공격이 취소되었습니다.`);
+        continue;
+      }
+      if (data.newTarget !== undefined) {
+        const newTarget = this.findPlayer(data.newTarget);
+        if (newTarget) attack.target = newTarget;
+      }
+      attack.damage = data.newDamage ?? data.damage;
+
+      const target = attack.target;
+      if (target.status === PlayerStatus.DEAD) {
+        attack.outcome = 'cancelled';
+        continue;
+      }
+
+      ctx.log(`${attacker.name}이(가) ${target.name}을(를) 공격합니다! (데미지: ${attack.damage})${attack.label ? ` [${attack.label}]` : ''}`);
+      target.wasAttacked = true;
+
+      const pierce = attack.pierce || ctx.flags(attacker).pierce;
+      const targetIntent = ctx.intentOf(target);
+
+      // 방어: 공격을 1회 확정적으로 무효화 (혼선 등으로 값이 배가되면 그만큼)
+      const blockCapacity = ctx.flags(target).valueMultiplier;
+      if (!pierce && target.hasDefended && (blocksUsed.get(target) ?? 0) < blockCapacity) {
+        blocksUsed.set(target, (blocksUsed.get(target) ?? 0) + 1);
+        attack.outcome = 'defended';
+        ctx.log(`${target.name}이(가) 방어로 공격을 무효화했습니다!`);
+        await this.emitEvent(GameEventType.DEFEND_ACTION, { player: target.id, defenseGauge: target.defenseGauge, damageReduction: 1 });
+      } else if (!pierce && !attack.ignoreEvade && targetIntent.action === 'EVADE' && !targetIntent.failed) {
+        const chance = ctx.evadeChanceOf(target);
+        const ignored = ctx.flags(attacker).ignoreEvadeBelow100 && chance < 100;
+        const success = !ignored && this.random() * 100 < chance;
+        await this.emitEvent(GameEventType.AFTER_EVADE, { player: target.id, attacker: attacker.id, success, chance });
+        if (ignored) {
+          ctx.log(`${attacker.name}의 공격이 ${target.name}의 회피를 무시합니다.`);
+        }
+        if (success) {
+          attack.outcome = 'evaded';
+          ctx.log(`${target.name}이(가) 회피에 성공했습니다!`);
+        }
+      }
+
+      if (attack.outcome === 'pending') {
+        attack.outcome = 'hit';
+        ctx.addDamage(target, { source: attacker, amount: attack.damage, pierce, label: '공격' });
+        await this.emitAfterAttackEvent(attacker.id, target.id, attack.damage);
+      }
+
+      this.forEachAbility(ctx, (ability, owner) => ability.onAttackResolved(ctx, owner, attack));
+    }
+  }
+
+  // 합산한 최종 피해 적용 (초반 보호 중에는 체력 하한 유지)
+  private applyDamage(ctx: TurnContext): void {
+    for (const [player, damage] of ctx.computeFinalDamage()) {
+      if (damage <= 0 || player.status === PlayerStatus.DEAD) continue;
+      const oldHp = player.hp;
+      player.hp -= damage;
+      if (this.isEarlyProtectionTurn() && player.hp < EARLY_PROTECTION_MIN_HP) {
+        player.hp = Math.min(oldHp, EARLY_PROTECTION_MIN_HP);
+        ctx.log(`[초반 보호] ${player.name}의 체력이 ${EARLY_PROTECTION_MIN_HP} 아래로 감소하지 않습니다.`);
+      }
+      ctx.recordDamageTaken(player, oldHp - player.hp);
+      ctx.log(`${player.name}이(가) ${damage}의 피해를 받았습니다. (체력: ${oldHp} → ${player.hp})`);
+    }
+  }
+
+  // 회피 카운트: 회피 +1 (선언 시 반영), 방어 +0, 그 외 -1 (극한에서는 감소하지 않음)
+  private updateEvadeCounts(ctx: TurnContext, logs: string[]): void {
+    if (this.isExtremeActive) return;
+
+    for (const player of this.gameState.players) {
+      if (player.status === PlayerStatus.DEAD || player.evadeCount === 0) continue;
+      const action = ctx.actionOf(player);
+      if (action === 'EVADE' || action === 'DEFEND') continue;
+
+      player.evadeCount--;
+      logs.push(`${player.name}의 회피카운트가 감소했습니다. (현재 회피카운트: ${player.evadeCount})`);
+    }
+  }
+
+  // 체력이 0 이하인 생존자 탈락 처리 (초반 보호, 능력의 탈락 저항 확인)
+  private async resolveEliminations(ctx: TurnContext): Promise<void> {
+    for (const player of this.gameState.players) {
+      if (player.status === PlayerStatus.DEAD || player.hp > 0) continue;
+
+      if (this.isEarlyProtectionTurn()) {
+        player.hp = EARLY_PROTECTION_MIN_HP;
+        ctx.log(`[초반 보호] ${player.name}의 체력이 ${EARLY_PROTECTION_MIN_HP} 아래로 감소하지 않습니다.`);
+        continue;
+      }
+
+      const ability = this.abilityManager.getPlayerAbility(player.id);
+      if (ability?.isActive && ability.preventElimination(ctx, player)) continue;
+
+      const beforeDeathEvent = await this.emitBeforeDeathEvent(player.id);
+      if (beforeDeathEvent.cancelled) {
+        player.hp = Math.max(1, player.hp);
+        ctx.log(`${player.name}의 사망이 방지되었습니다!`);
+        continue;
+      }
+
+      player.hp = 0;
+      player.status = PlayerStatus.DEAD;
+      ctx.eliminated.push(player);
+      ctx.log(`${player.name}이(가) 사망했습니다!`);
+      await this.emitAfterDeathEvent(player.id);
+    }
+  }
+
+  // 다음 턴 봉인 여부를 화면 표시용 플래그에 반영
+  private syncSealFlags(nextTurn: number): void {
+    for (const player of this.gameState.players) {
+      player.isAbilitySealed = this.statusEffectManager.isScheduled(player.id, 'ability_seal', nextTurn);
+      player.isDefenseSealed = this.statusEffectManager.isScheduled(player.id, 'defend_seal', nextTurn);
     }
   }
 
   // 번호(id)를 교체하고 번호 기준으로 관리되는 데이터도 함께 옮김
-  private swapPlayerNumbers(playerA: Player, playerB: Player, actions: PlayerAction[]): void {
+  private swapPlayerNumbers(playerA: Player, playerB: Player): void {
     const idA = playerA.id;
     const idB = playerB.id;
     playerA.id = idB;
@@ -672,425 +1027,13 @@ export class TurnProcessor {
     if (startHpA !== undefined) this.lastTurnHpChanges.set(idB, startHpA);
     if (startHpB !== undefined) this.lastTurnHpChanges.set(idA, startHpB);
 
-    // 각자의 행동은 그대로 유지 (공격 대상 번호는 바뀌지 않음)
-    for (const action of actions) {
-      if (action.playerId === idA) action.playerId = idB;
-      else if (action.playerId === idB) action.playerId = idA;
-    }
-
     this.gameState.players.sort((a, b) => a.id - b.id);
-  }
-
-  // 집중 공격: 3번째 턴부터, 한 턴에 3명 이상의 공격 타겟이 되면
-  // 이번 턴 "받는 피해 1 감소", 다음 턴 "가하는 피해 1 증가"
-  private async checkFocusAttack(actions: PlayerAction[], turnNumber: number, logs: string[]): Promise<void> {
-    if (turnNumber < FOCUS_ATTACK_START_TURN) return;
-
-    const attackersByTarget = new Map<number, number[]>();
-    for (const action of actions) {
-      if (action.actionType !== 'ATTACK' || action.playerId === action.targetId) continue;
-      const attacker = this.findPlayer(action.playerId);
-      if (!attacker || attacker.status === PlayerStatus.DEAD) continue;
-
-      const attackers = attackersByTarget.get(action.targetId) ?? [];
-      attackers.push(attacker.id);
-      attackersByTarget.set(action.targetId, attackers);
-    }
-
-    for (const [targetId, attackerIds] of attackersByTarget) {
-      const target = this.findPlayer(targetId);
-      if (!target || target.status === PlayerStatus.DEAD || attackerIds.length < FOCUS_ATTACK_MIN_ATTACKERS) continue;
-
-      this.statusEffectManager.applyStatusEffect(target.id, 'taken_damage_reduction', 1, 1);
-      this.statusEffectManager.scheduleStatusEffect(target.id, 'dealt_damage_increase', turnNumber + 1, 1, 1);
-      logs.push(`[집중 공격] ${target.name}이(가) ${attackerIds.length}명의 공격 타겟이 되어 이번 턴 받는 피해가 1 감소하고, 다음 턴 가하는 피해가 1 증가합니다.`);
-
-      await this.emitEvent(GameEventType.FOCUS_ATTACK, { player: target.id, attackers: attackerIds, turn: turnNumber });
-    }
-  }
-
-  private async processActions(actions: PlayerAction[], logs: string[]): Promise<void> {
-    // 행동을 처리 단계별로 한 번에 분류 (입력 순서 유지)
-    const defendActions: PlayerAction[] = [];
-    const evadeActions: PlayerAction[] = [];
-    const offensiveActions: PlayerAction[] = [];
-    for (const action of actions) {
-      switch (action.actionType) {
-        case 'DEFEND':
-          defendActions.push(action);
-          break;
-        case 'EVADE':
-          evadeActions.push(action);
-          break;
-        case 'ATTACK':
-          offensiveActions.push(action);
-          break;
-        case 'ABILITY':
-          // 운명 교차는 턴 처리 시작 전에 이미 처리됨
-          if (!this.isFateCrossAction(action)) {
-            offensiveActions.push(action);
-          }
-          break;
-      }
-    }
-
-    // 1단계: 방어 선언 먼저 처리 (hasDefended 플래그 설정)
-    for (const action of defendActions) {
-      const player = this.findPlayer(action.playerId);
-      if (!player || player.status === PlayerStatus.DEAD) {
-        continue;
-      }
-      await this.processDefend(player, logs);
-    }
-
-    // 2단계: 회피 선언 처리 (evadeCount 증가)
-    for (const action of evadeActions) {
-      const player = this.findPlayer(action.playerId);
-      if (!player || player.status === PlayerStatus.DEAD) {
-        continue;
-      }
-      await this.processEvade(player, logs);
-    }
-
-    // 3단계: 공격과 능력 처리 (방어/회피 상태 확인)
-    for (const action of offensiveActions) {
-      const player = this.findPlayer(action.playerId);
-      if (!player || player.status === PlayerStatus.DEAD) {
-        continue;
-      }
-
-      this.debug(`[액션 처리] ${player.name}의 ${action.actionType} 액션을 처리합니다.`);
-
-      if (action.actionType === 'ABILITY') {
-        await this.processAbility(player, action, logs);
-        continue;
-      }
-
-      const target = this.findPlayer(action.targetId);
-      if (target) {
-        await this.processAttack(player, target, logs);
-      }
-    }
-  }
-
-  private async processAttack(attacker: Player, target: Player, logs: string[]): Promise<void> {
-    this.debug(`[공격 처리] ${attacker.name}이(가) ${target.name}을(를) 공격합니다.`);
-
-    // Before Attack 이벤트 발생
-    const beforeAttackEvent = await this.emitBeforeAttackEvent(attacker.id, target.id);
-
-    // 이벤트가 취소되면 공격 중단
-    if (beforeAttackEvent.cancelled) {
-      this.debug(`[공격 처리] ${attacker.name}의 공격이 취소되었습니다.`);
-      logs.push(`${attacker.name}의 공격이 취소되었습니다.`);
-      return;
-    }
-
-    const attackData = beforeAttackEvent.data as AttackEvent;
-    let finalTarget = target;
-    let finalDamage = attackData.damage;
-
-    if (beforeAttackEvent.modified) {
-      // 타겟 변경 체크
-      if (attackData.newTarget) {
-        const newTarget = this.findPlayer(attackData.newTarget);
-        if (newTarget) {
-          finalTarget = newTarget;
-          this.debug(`[공격 처리] 타겟이 ${target.name}에서 ${finalTarget.name}으로 변경되었습니다.`);
-        }
-      }
-
-      // 데미지 변경 체크
-      if (attackData.newDamage !== undefined) {
-        finalDamage = attackData.newDamage;
-        this.debug(`[공격 처리] 데미지가 ${attackData.damage}에서 ${finalDamage}으로 변경되었습니다.`);
-      }
-
-      // 공격 성공 여부 체크
-      if (attackData.attackSuccess === false) {
-        this.debug(`[공격 처리] ${attacker.name}의 공격이 실패했습니다.`);
-        logs.push(`${attacker.name}의 공격이 실패했습니다.`);
-        return;
-      }
-    }
-
-    // 공격 로그
-    logs.push(`${attacker.name}이(가) ${finalTarget.name}을(를) 공격합니다! (데미지: ${finalDamage})`);
-    finalTarget.wasAttacked = true;
-
-    // 방어 체크 - 방어는 공격을 1회 확정적으로 무효화 (게이지는 processDefend에서 이미 소모됨)
-    if (finalTarget.hasDefended && !this.blockedDefenders.has(finalTarget)) {
-      this.blockedDefenders.add(finalTarget);
-      this.debug(`[공격 처리] ${finalTarget.name}이(가) 방어로 공격을 무효화했습니다.`);
-      logs.push(`${finalTarget.name}이(가) 방어로 공격을 무효화했습니다!`);
-
-      await this.emitEvent(GameEventType.DEFEND_ACTION, {
-        player: finalTarget.id,
-        defenseGauge: finalTarget.defenseGauge,
-        damageReduction: 1
-      });
-      return; // 데미지 없음
-    }
-
-    // 회피 선택한 경우만 회피 판정 실행 (선택 안 했으면 바로 데미지 적용)
-    if (finalTarget.actionType === 'EVADE') {
-      this.debug(`[공격 처리] ${finalTarget.name}이(가) 회피를 시도합니다.`);
-
-      await this.emitEvent(GameEventType.BEFORE_EVADE, { player: finalTarget.id, attacker: attacker.id });
-
-      // 회피 판정
-      const evadeChance = this.calculateEvadeChance(finalTarget);
-      const isEvadeSuccess = Math.random() * 100 < evadeChance;
-
-      this.debug(`[공격 처리] ${finalTarget.name}의 회피 판정: ${evadeChance}% 확률, 성공: ${isEvadeSuccess}`);
-
-      await this.emitEvent(GameEventType.AFTER_EVADE, {
-        player: finalTarget.id,
-        attacker: attacker.id,
-        success: isEvadeSuccess
-      });
-
-      if (isEvadeSuccess) {
-        this.debug(`[공격 처리] ${finalTarget.name}이(가) 회피에 성공했습니다.`);
-        logs.push(`${finalTarget.name}이(가) 회피에 성공했습니다!`);
-        return;
-      }
-    }
-
-    // 받는 피해 증감 적용 후 데미지 적용 (초반 보호 중에는 체력 하한 유지)
-    finalDamage = this.applyTakenDamageModifiers(finalTarget, finalDamage);
-    const oldHp = finalTarget.hp;
-    finalTarget.hp -= finalDamage;
-    if (this.isEarlyProtectionTurn() && finalTarget.hp < EARLY_PROTECTION_MIN_HP) {
-      finalTarget.hp = Math.min(oldHp, EARLY_PROTECTION_MIN_HP);
-      logs.push(`[초반 보호] ${finalTarget.name}의 체력이 ${EARLY_PROTECTION_MIN_HP} 아래로 감소하지 않습니다.`);
-    }
-
-    this.debug(`[공격 처리] ${finalTarget.name}에게 데미지 적용: ${oldHp} → ${finalTarget.hp} (데미지: ${finalDamage})`);
-
-    await this.emitAfterAttackEvent(attacker.id, finalTarget.id, finalDamage);
-
-    // 체력이 0 이하가 되면 사망 처리
-    if (finalTarget.hp <= 0) {
-      const beforeDeathEvent = await this.emitBeforeDeathEvent(finalTarget.id);
-
-      // 이벤트가 취소되면 사망 방지
-      if (beforeDeathEvent.cancelled) {
-        this.debug(`[공격 처리] ${finalTarget.name}의 사망이 방지되었습니다.`);
-        finalTarget.hp = Math.max(1, finalTarget.hp); // 최소 1로 설정
-        logs.push(`${finalTarget.name}의 사망이 방지되었습니다!`);
-      } else {
-        finalTarget.hp = 0;
-        finalTarget.status = PlayerStatus.DEAD;
-
-        this.debug(`[공격 처리] ${finalTarget.name}이(가) 사망했습니다.`);
-        logs.push(`${finalTarget.name}이(가) 사망했습니다!`);
-
-        await this.emitAfterDeathEvent(finalTarget.id, attacker.id);
-      }
-    } else {
-      logs.push(`${finalTarget.name}의 체력: ${oldHp} → ${finalTarget.hp}`);
-    }
-  }
-
-  private async processDefend(player: Player, logs: string[]): Promise<void> {
-    this.debug(`[방어 처리] ${player.name}이(가) 방어를 시도합니다.`);
-
-    if (player.isDefenseSealed) {
-      logs.push(`${player.name}의 방어 행동이 봉인되어 방어에 실패했습니다.`);
-      return;
-    }
-
-    const beforeDefendEvent = await this.emitEvent(GameEventType.BEFORE_DEFEND, { player: player.id });
-
-    // 이벤트가 취소되었으면 중단
-    if (beforeDefendEvent.cancelled) {
-      this.debug(`[방어 처리] ${player.name}의 방어가 취소되었습니다.`);
-      logs.push(`${player.name}의 방어가 취소되었습니다.`);
-      return;
-    }
-
-    // 방어 선택 시점에 게이지 소모
-    if (player.defenseGauge > 0) {
-      const oldDefenseGauge = player.defenseGauge;
-      player.defenseGauge--;
-      player.hasDefended = true;
-
-      this.debug(`[방어 처리] ${player.name}의 방어게이지를 소모합니다: ${oldDefenseGauge} → ${player.defenseGauge} (방어 성공)`);
-    } else {
-      // 방어 게이지 부족으로 방어 실패 처리
-      this.debug(`[방어 처리] ${player.name}의 방어게이지가 부족해 방어에 실패했습니다.`);
-      logs.push(`${player.name}의 방어게이지가 부족해 방어에 실패했습니다.`);
-    }
-  }
-
-  private async processEvade(player: Player, logs: string[]): Promise<void> {
-    await this.emitEvent(GameEventType.EVADE_ACTION, { player: player.id });
-
-    // 회피카운트 즉시 증가
-    const oldEvadeCount = player.evadeCount;
-    player.evadeCount++;
-    this.debug(`[회피 처리] ${player.name}의 회피카운트: ${oldEvadeCount} → ${player.evadeCount} (회피 선택으로 +1)`);
-    logs.push(`${player.name}의 회피카운트가 증가했습니다. (현재 회피카운트: ${player.evadeCount})`);
-  }
-
-  // 회피 카운트: 회피 +1 (선언 시 반영), 방어 +0, 그 외 -1 (극한에서는 감소하지 않음)
-  private updateEvadeCounts(logs: string[]): void {
-    if (this.isExtremeActive) return;
-
-    for (const player of this.gameState.players) {
-      if (player.status === PlayerStatus.DEAD || player.evadeCount === 0) continue;
-      if (player.actionType === 'EVADE' || player.actionType === 'DEFEND') continue;
-
-      player.evadeCount--;
-      logs.push(`${player.name}의 회피카운트가 감소했습니다. (현재 회피카운트: ${player.evadeCount})`);
-    }
-  }
-
-  // 능력 행동을 실행할 능력 ID, 대상, 추가 입력으로 해석
-  private resolveAbilityRequest(
-    player: Player,
-    action: PlayerAction
-  ): { abilityId: string; targets: number[]; parameters: Record<string, any> } | null {
-    const ownAbilityId = this.abilityManager.getPlayerAbility(player.id)?.id;
-
-    // 로그 형식 텍스트 입력 지원: "<id> -> <id>, <?>"
-    if (action.abilityId?.includes('->')) {
-      const parsedAction = this.parseAbilityInput(action.abilityId)[0];
-      const abilityId = parsedAction?.abilityId ?? ownAbilityId;
-      if (!parsedAction || !abilityId) return null;
-      return {
-        abilityId,
-        targets: [parsedAction.targetId],
-        parameters: { targetId: parsedAction.targetId, prediction: parsedAction.prediction }
-      };
-    }
-
-    const abilityId = action.abilityId ?? ownAbilityId;
-    if (!abilityId) return null;
-
-    const targetId = action.untargeted ? undefined : action.targetId;
-    return {
-      abilityId,
-      targets: targetId === undefined ? [] : [targetId, ...(action.additionalTargets ?? [])],
-      parameters: {
-        targetId,
-        additionalTargets: action.additionalTargets,
-        input: action.abilityInput,
-        prediction: action.prediction
-      }
-    };
-  }
-
-  private async processAbility(player: Player, action: PlayerAction, logs: string[]): Promise<void> {
-    const request = this.resolveAbilityRequest(player, action);
-    if (!request) {
-      this.debug(`[능력 처리] 능력 입력 해석 실패: ${action.abilityId}`);
-      logs.push(`${player.name}의 능력 사용이 실패했습니다. (능력 또는 입력이 없습니다)`);
-      return;
-    }
-
-    this.debug(`[능력 처리] ${player.name}이(가) 능력을 사용합니다: ${request.abilityId}`);
-
-    // 능력 봉인: 이번 턴 능력을 사용할 수 없음 (양자화는 봉인 상태에서도 사용 가능)
-    if (player.isAbilitySealed && request.abilityId !== 'quantumization') {
-      logs.push(`${player.name}: 능력이 봉인되어 사용할 수 없습니다.`);
-      return;
-    }
-    if (player.abilityUses <= 0) {
-      logs.push(`${player.name}: 남은 능력 사용 횟수가 없습니다.`);
-      return;
-    }
-
-    try {
-      const result = await this.abilityManager.executeAbility(
-        player.id,
-        request.abilityId,
-        request.targets,
-        request.parameters
-      );
-
-      logs.push(`${player.name}: ${result.message}`);
-      if (!result.success) {
-        this.debug(`[능력 처리] ${player.name}의 능력 사용 실패: ${result.message}`);
-        return;
-      }
-
-      player.abilityUses = Math.max(0, player.abilityUses - 1);
-      this.debug(`[능력 처리] ${player.name}의 능력 사용 성공: ${result.message}`);
-      const resultTargetId = result.target ?? player.id;
-
-      // 데미지가 있는 경우 After Attack 이벤트 발생
-      if (result.damage) {
-        await this.emitAfterAttackEvent(player.id, result.target ?? 0, result.damage);
-      }
-
-      // 힐링이 있는 경우 Before/After Heal 이벤트 발생 (극한에서는 회복 불가)
-      if (result.heal) {
-        if (this.isExtremeActive) {
-          logs.push('[극한] 체력을 회복할 수 없습니다.');
-        } else {
-          const beforeHealEvent = await this.emitBeforeHealEvent(resultTargetId, result.heal);
-          const targetPlayer = beforeHealEvent.cancelled ? undefined : this.findPlayer(resultTargetId);
-          if (targetPlayer) {
-            const oldHp = targetPlayer.hp;
-            const finalHealAmount = Math.min(result.heal, targetPlayer.maxHp - targetPlayer.hp);
-            targetPlayer.hp = Math.min(targetPlayer.maxHp, targetPlayer.hp + result.heal);
-
-            this.debug(`[능력 처리] ${targetPlayer.name}의 체력 회복: ${oldHp} → ${targetPlayer.hp} (회복량: ${finalHealAmount})`);
-            await this.emitAfterHealEvent(targetPlayer.id, result.heal, finalHealAmount);
-          }
-        }
-      }
-
-      // 사망이 있는 경우 Before/After Death 이벤트 발생
-      if (result.death) {
-        const targetPlayer = this.findPlayer(resultTargetId);
-        if (targetPlayer && result.damage && this.isEarlyProtectionTurn()) {
-          // 초반 보호: 피해로는 체력이 하한 아래로 감소하지 않음
-          targetPlayer.hp = Math.max(targetPlayer.hp, EARLY_PROTECTION_MIN_HP);
-          targetPlayer.status = PlayerStatus.ALIVE;
-          logs.push(`[초반 보호] ${targetPlayer.name}의 체력이 ${EARLY_PROTECTION_MIN_HP} 아래로 감소하지 않습니다.`);
-        } else if (targetPlayer) {
-          const beforeDeathEvent = await this.emitBeforeDeathEvent(resultTargetId);
-          if (beforeDeathEvent.cancelled) {
-            targetPlayer.hp = Math.max(1, targetPlayer.hp);
-            targetPlayer.status = PlayerStatus.ALIVE;
-            logs.push(`${targetPlayer.name}의 사망이 방지되었습니다!`);
-          } else {
-            targetPlayer.hp = 0;
-            targetPlayer.status = PlayerStatus.DEAD;
-
-            this.debug(`[능력 처리] ${targetPlayer.name}이(가) 능력으로 사망했습니다.`);
-            logs.push(`${targetPlayer.name}이(가) 사망했습니다!`);
-            await this.emitAfterDeathEvent(targetPlayer.id, player.id);
-          }
-        }
-      }
-    } catch (error) {
-      this.debug(`[능력 처리] ${player.name}의 능력 실행 중 오류: ${error}`);
-      logs.push(`${player.name}의 능력 사용 중 오류가 발생했습니다.`);
-    }
   }
 
   // 회피 확률 (최소 0%): 5 * ((생존한 플레이어 수) - 2*(본인의 회피 카운트))%
   private calculateEvadeChance(player: Player): number {
     const chance = 5 * (this.countAlivePlayers() - player.evadeCount * 2);
     return Math.max(0, chance);
-  }
-
-  // 가하는 피해: 공격력 + 가하는 피해 증가 - 가하는 피해 감소 (최소 0)
-  private calculateDamage(attacker: Player): number {
-    const increase = this.statusEffectManager.getStacks(attacker.id, 'dealt_damage_increase');
-    const reduction = this.statusEffectManager.getStacks(attacker.id, 'damage_reduction');
-    return Math.max(0, attacker.attack + increase - reduction);
-  }
-
-  // 받는 최종 피해: 받는 피해 증가는 피해가 0이어도 공격을 받았다면 적용 (최소 0)
-  private applyTakenDamageModifiers(target: Player, damage: number): number {
-    const increase = this.statusEffectManager.getStacks(target.id, 'damage_increase');
-    const reduction = this.statusEffectManager.getStacks(target.id, 'taken_damage_reduction');
-    return Math.max(0, damage + increase - reduction);
   }
 
   // 데스존: 매 5턴마다 생존자의 최대 체력 1 감소
@@ -1103,31 +1046,6 @@ export class TurnProcessor {
       player.hp = Math.min(player.hp, player.maxHp);
     }
     logs.push(`[데스존] ${turnNumber}턴 종료: 모든 생존자의 최대 체력이 1 감소합니다.`);
-  }
-
-  // 턴 종료 후 체력이 0 이하로 남은 생존자 처리 (균열·데스존 피해 등)
-  private async resolvePendingDeaths(logs: string[]): Promise<void> {
-    for (const player of this.gameState.players) {
-      if (player.status === PlayerStatus.DEAD || player.hp > 0) continue;
-
-      if (this.isEarlyProtectionTurn()) {
-        player.hp = EARLY_PROTECTION_MIN_HP;
-        logs.push(`[초반 보호] ${player.name}의 체력이 ${EARLY_PROTECTION_MIN_HP} 아래로 감소하지 않습니다.`);
-        continue;
-      }
-
-      const beforeDeathEvent = await this.emitBeforeDeathEvent(player.id);
-      if (beforeDeathEvent.cancelled) {
-        player.hp = Math.max(1, player.hp);
-        logs.push(`${player.name}의 사망이 방지되었습니다!`);
-        continue;
-      }
-
-      player.hp = 0;
-      player.status = PlayerStatus.DEAD;
-      logs.push(`${player.name}이(가) 사망했습니다!`);
-      await this.emitAfterDeathEvent(player.id);
-    }
   }
 
   // 초반 보호: 2턴 안에 체력이 3 이하까지 감소한 플레이어는 선택지를 얻음 (1회)
@@ -1185,8 +1103,9 @@ export class TurnProcessor {
 
     player.abilityId = assignedAbilityId;
     player.ability = ability.name;
-    player.abilityUses = ability.maxUses;
-    player.maxAbilityUses = ability.maxUses;
+    const assigned = this.abilityManager.getPlayerAbility(player.id);
+    player.abilityUses = assigned?.unlimited ? -1 : (assigned?.startUses ?? ability.maxUses);
+    player.maxAbilityUses = assigned?.unlimited ? -1 : ability.maxUses;
     return `[초반 보호] ${player.name}: 능력을 ${ability.name}(으)로 교체했습니다.`;
   }
 
@@ -1289,23 +1208,6 @@ export class TurnProcessor {
     await this.emitEvent(GameEventType.TURN_END, {
       turn: this.gameState.currentTurn,
       players: this.gameState.players
-    });
-  }
-
-  private async emitBeforeAttackEvent(attacker: number, target: number): Promise<ModifiableEvent> {
-    const attackerPlayer = this.findPlayer(attacker);
-    const targetPlayer = this.findPlayer(target);
-
-    if (!attackerPlayer || !targetPlayer) {
-      throw new Error(`플레이어를 찾을 수 없습니다: attacker=${attacker}, target=${target}`);
-    }
-
-    return this.emitEvent(GameEventType.BEFORE_ATTACK, {
-      attacker,
-      target,
-      damage: this.calculateDamage(attackerPlayer),
-      attackerPlayer,
-      targetPlayer
     });
   }
 

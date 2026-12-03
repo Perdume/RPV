@@ -28,10 +28,8 @@ import { Unseeable } from './Unseeable';
 import { WillLoss } from './WillLoss';
 import { FallenCrown } from './FallenCrown';
 import { FateCross } from './FateCross';
-import { BurningEmbers } from './BurningEmbers';
 import { Annihilation } from './Annihilation';
 import { PlayingDead } from './PlayingDead';
-import { FateExchange } from './FateExchange';
 import { RisingAshes } from './RisingAshes';
 
 // 이벤트 타입 → 능력 핸들러 메서드 매핑
@@ -80,7 +78,10 @@ const ABILITY_ID_MAP: { [key: string]: string } = {
   'synchronize': 'synchronize',
   '동기화': 'synchronize',
   'ghostSummoning': 'ghostSummoning',
-  '원귀 강령': 'ghostSummoning'
+  '원귀 강령': 'ghostSummoning',
+  // 예전 중복 구현의 ID는 현재 능력으로 연결
+  'fateExchange': 'fateCross',
+  'burningEmbers': 'risingAshes'
 };
 
 // 같은 이름을 가진 능력 클래스가 둘 이상일 때 이름으로 선택할 능력 (공백 제거 기준)
@@ -95,7 +96,8 @@ const normalizeAbilityKey = (value: string): string => value.replace(/\s+/g, '')
 export class AbilityManager {
   private static instance: AbilityManager | null = null; // 🔧 추가: singleton 인스턴스
   
-  private abilities: Map<string, Ability> = new Map();
+  private abilities: Map<string, Ability> = new Map(); // 능력 정보 조회용 (이름, 설명, 최대 사용 횟수)
+  private factories: Map<string, () => BaseAbility> = new Map(); // 플레이어마다 새 인스턴스 생성
   private playerAbilities: Map<number, BaseAbility> = new Map();
   private sortedAbilitiesCache: BaseAbility[] | null = null; // 우선순위 정렬 캐시 (능력 할당 시 무효화)
   private gameState: { players: Player[] } | null = null;
@@ -179,40 +181,60 @@ export class AbilityManager {
   }
 
   private registerDefaultAbilities(): void {
-    // 기본 능력들 등록 (정적 import 사용)
-    this.abilities.set('multipleStrike', new MultipleStrike());
-    this.abilities.set('sniperRifle', new SniperRifle());
-    this.abilities.set('quantumization', new Quantumization());
-    this.abilities.set('swiftCounter', new SwiftCounter());
-    this.abilities.set('alzheimer', new Alzheimer());
-    this.abilities.set('judge', new Judge());
-    this.abilities.set('synchronize', new Synchronize());
-    this.abilities.set('ghostSummoning', new GhostSummoning());
-    this.abilities.set('confusion', new Confusion());
-    this.abilities.set('weaponBreak', new WeaponBreak());
-    this.abilities.set('preemptivePrediction', new PreemptivePrediction());
-    this.abilities.set('discordDissonance', new DiscordDissonance());
-    this.abilities.set('endOfDestruction', new EndOfDestruction());
-    this.abilities.set('greatFailure', new GreatFailure());
-    this.abilities.set('liveToDie', new LiveToDie());
-    this.abilities.set('painfulMemory', new PainfulMemory());
-    this.abilities.set('shadowInDarkness', new ShadowInDarkness());
-    this.abilities.set('woundAnalysis', new WoundAnalysis());
-    
-    // Phase 5: 새로 구현한 능력들
-    this.abilities.set('targetManipulation', new TargetManipulation());
-    this.abilities.set('suppressedFreedom', new SuppressedFreedom());
-    this.abilities.set('unseeable', new Unseeable());
-    this.abilities.set('willLoss', new WillLoss());
-    this.abilities.set('fallenCrown', new FallenCrown());
-    this.abilities.set('fateCross', new FateCross());
-    this.abilities.set('burningEmbers', new BurningEmbers());
-    this.abilities.set('annihilation', new Annihilation());
-    this.abilities.set('playingDead', new PlayingDead());
+    const factories: Array<() => BaseAbility> = [
+      // 공격형
+      () => new MultipleStrike(),
+      () => new SniperRifle(),
+      () => new Quantumization(),
+      () => new WoundAnalysis(),
+      () => new ShadowInDarkness(),
+      () => new Synchronize(),
+      () => new EndOfDestruction(),
+      () => new PainfulMemory(),
+      // 방어형
+      () => new SwiftCounter(),
+      () => new DiscordDissonance(),
+      () => new LiveToDie(),
+      // 디버프형
+      () => new GreatFailure(),
+      () => new WeaponBreak(),
+      () => new GhostSummoning(),
+      () => new Confusion(),
+      () => new PreemptivePrediction(),
+      () => new TargetManipulation(),
+      () => new SuppressedFreedom(),
+      () => new Alzheimer(),
+      () => new Unseeable(),
+      () => new WillLoss(),
+      () => new FallenCrown(),
+      // 특수 (규칙)
+      () => new FateCross(),
+      () => new RisingAshes(),
+      () => new Annihilation(),
+      () => new PlayingDead(),
+      () => new Judge()
+    ];
+    for (const factory of factories) {
+      const prototype = factory();
+      this.abilities.set(prototype.id, prototype);
+      this.factories.set(prototype.id, factory);
+    }
+  }
 
-    // Phase 7: 최고난이도 능력들
-    this.abilities.set('fateExchange', new FateExchange());
-    this.abilities.set('risingAshes', new RisingAshes());
+  // 능력 ID로 새 인스턴스 생성 (등록된 팩토리가 없으면 등록된 인스턴스를 공유)
+  createAbility(abilityId: string): BaseAbility | undefined {
+    const factory = this.factories.get(abilityId);
+    if (factory) {
+      const ability = factory();
+      ability.setAbilityManager(this);
+      return ability;
+    }
+    return this.abilities.get(abilityId) as BaseAbility | undefined;
+  }
+
+  // 할당된 모든 능력 (플레이어 번호, 능력)
+  getAssignedAbilities(): Array<[number, BaseAbility]> {
+    return Array.from(this.playerAbilities.entries());
   }
 
   private setupEventHandlers(): void {
@@ -262,14 +284,14 @@ export class AbilityManager {
   // 능력 ID 또는 이름으로 능력을 할당하고, 할당된 능력 ID를 반환 (없으면 null)
   assignAbility(playerId: number, abilityId: string): string | null {
     const resolvedAbilityId = this.resolveAbilityId(abilityId);
-    const ability = resolvedAbilityId ? this.abilities.get(resolvedAbilityId) : undefined;
+    const ability = resolvedAbilityId ? this.createAbility(resolvedAbilityId) : undefined;
     if (!resolvedAbilityId || !ability) {
       return null;
     }
 
-    (ability as BaseAbility).setOwner(playerId);
-    (ability as BaseAbility).setAbilityManager(this as any);
-    this.playerAbilities.set(playerId, ability as BaseAbility);
+    ability.setAbilityManager(this);
+    ability.setOwner(playerId);
+    this.playerAbilities.set(playerId, ability);
     this.sortedAbilitiesCache = null;
     console.log(`[ABILITY] Owner 설정 완료: Player ${playerId} -> ${resolvedAbilityId}`);
     return resolvedAbilityId;
@@ -443,8 +465,10 @@ export class AbilityManager {
     return new Map(this.variables);
   }
 
+  // 인스턴스를 직접 등록 (모든 플레이어가 이 인스턴스를 공유)
   registerAbility(ability: Ability): void {
     this.abilities.set(ability.id, ability);
+    this.factories.delete(ability.id);
   }
 
   getAbility(id: string): Ability | undefined {

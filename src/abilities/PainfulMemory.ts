@@ -1,126 +1,66 @@
-import { BaseAbility } from './BaseAbility';
-import { AbilityContext, Player, ModifiableEvent, AttackEvent } from '../types/game.types';
+import { BaseAbility, ActivationResult } from './BaseAbility';
+import { Player, PlayerStatus } from '../types/game.types';
+import { TurnContext, AbilityUse, Attack, PRIORITY } from '../engine/TurnContext';
 
+const MAX_DAMAGE_BONUS = 4;
+
+// 잠식되는 고통의 기억 (공격형) 3/3회
+// 사용 조건: 없음
+// 패시브:
+// 1. 연속 2턴째 공격 행동을 하지 않았다면, 매 턴 시작시 체력이 1 감소합니다.
+// 2. 3번째 턴부터 적용됩니다. 이전 턴 감소한 체력 만큼 이번 턴 가하는 피해 증가를 얻습니다. (최대 4)
+// 3. 턴 종료시 다른 플레이어가 탈락했다면, 체력을 [2 + 현재 탈락한 플레이어 수] 만큼 회복합니다. (게임당 1회)
+// 효과: 이번 턴 0~4중 임의의 체력 감소 (체력 1 이하로 감소하지 않음), 공격 성공시 타겟에게 균열 부여,
+// 다음 턴 가하는 피해 1 증가, 다음 턴 자신의 능력 봉인, 다음 턴 강조.
 export class PainfulMemory extends BaseAbility {
-  private consecutiveNonAttackTurns: number = 0;
-  private lastTurnHpReduction: number = 0;
-  private deathResistanceUsed: boolean = false;
+  private turnsWithoutAttack = 0;
+  private lastTurnHpLoss = 0;
+  private recoveryUsed = false;
+  private activeTurn: number | null = null;
 
   constructor() {
-    super('painfulMemory', '잠식되는 고통의 기억', '복잡한 패시브 효과를 가진 능력입니다.', 0, 3);
+    super('painfulMemory', '잠식되는 고통의 기억', '이 고통을.. 나만 겪을 순 없잖아?', 0, 3);
+    this.priority = PRIORITY.NORMAL;
   }
 
-  async execute(context: AbilityContext, parameters: Record<string, any> = {}): Promise<{ success: boolean; message: string; damage?: number; heal?: number; death?: boolean; target?: number }> {
-    // 0~4 중 임의의 체력 감소
-    const hpReduction = Math.floor(Math.random() * 5);
-    const player = context.player;
-    
-    if (player) {
-      // 체력 1 이하로 감소하지 않음
-      const newHp = Math.max(1, player.hp - hpReduction);
-      const actualReduction = player.hp - newHp;
-      player.hp = newHp;
-      
-      // 이번 턴 효과 적용
-      this.setTurn('crack_on_attack', true, context.currentTurn);
-      this.setTurn('damage_boost_next_turn', true, context.currentTurn);
-      this.setTurn('ability_seal_next_turn', true, context.currentTurn);
-      
-      // 다음 턴 가하는 피해 1 증가
-      this.setSession('damage_boost_next_turn', {
-        turn: context.currentTurn + 1,
-        amount: 1
-      });
-      
-      // 다음 턴 능력 봉인
-      this.setSession('ability_seal_next_turn', {
-        turn: context.currentTurn + 1
-      });
-
-      return {
-        success: true,
-        message: `${player.name}이(가) 고통의 기억을 발동합니다! 체력 ${actualReduction} 감소`,
-        target: player.id
-      };
+  onTurnBegin(ctx: TurnContext, owner: Player): void {
+    if (this.turnsWithoutAttack >= 2) {
+      ctx.loseHp(owner, 1, `${this.name} 패시브`);
     }
-
-    return { success: false, message: '플레이어를 찾을 수 없습니다.' };
-  }
-
-  // 패시브: 턴 시작시 모든 효과 적용
-  async onTurnStart(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    const player = this.getOwnerPlayer();
-    
-    if (player && player.actionType !== 'ATTACK') {
-      this.consecutiveNonAttackTurns++;
-      
-      if (this.consecutiveNonAttackTurns >= 2) {
-        player.hp = Math.max(1, player.hp - 1);
-        this.lastTurnHpReduction = 1;
-        console.log(`[고통의 기억] ${player.name} 연속 ${this.consecutiveNonAttackTurns}턴 공격하지 않아 체력 1 감소`);
-      }
-    } else if (player && player.actionType === 'ATTACK') {
-      this.consecutiveNonAttackTurns = 0;
-    }
-    
-    // 패시브 2: 3번째 턴부터 적용. 이전 턴 감소한 체력 만큼 이번 턴 "가하는 피해 증가"를 얻음 (최대 4)
-    if (currentTurn >= 3 && this.lastTurnHpReduction > 0) {
-      const damageBoost = Math.min(this.lastTurnHpReduction, 4);
-      this.setTurn('damage_boost', damageBoost, currentTurn);
-      console.log(`[고통의 기억] ${this.ownerId} 이전 턴 체력 감소로 피해 증가 ${damageBoost} 획득`);
-      this.lastTurnHpReduction = 0;
+    if (ctx.turn >= 3 && this.lastTurnHpLoss > 0) {
+      const bonus = Math.min(this.lastTurnHpLoss, MAX_DAMAGE_BONUS);
+      ctx.applyStatus(null, owner, 'dealt_damage_increase', bonus);
+      ctx.log(`[${this.name}] ${owner.name}이(가) 이전 턴 감소한 체력만큼 가하는 피해가 ${bonus} 증가합니다.`);
     }
   }
 
-  // 패시브 3: 다른 플레이어가 탈락하면, 이번 턴 자신은 탈락을 저항하고 다음 턴 체력 회복
-  async onPlayerDeath(event: ModifiableEvent): Promise<void> {
-    if (!this.deathResistanceUsed) {
-      const deadPlayerId = (event.data as any).playerId;
-      if (deadPlayerId !== this.ownerId) {
-        this.deathResistanceUsed = true;
-        
-        // 이번 턴 탈락 저항 (1 이하로 감소하지 않음)
-        this.setTurn('death_resistance', true, this.getSession('current_turn') as number || 0);
-        
-        // 다음 턴 체력 회복 [2 + 현재 탈락한 플레이어 수]
-        const deadPlayersCount = this.getSession('dead_players_count') as number || 0;
-        const healAmount = 2 + deadPlayersCount;
-        
-        this.setSession('heal_next_turn', {
-          turn: (this.getSession('current_turn') as number || 0) + 1,
-          amount: healAmount
-        });
-        
-        console.log(`[고통의 기억] ${this.ownerId} 탈락 저항 활성화, 다음 턴 체력 ${healAmount} 회복`);
-      }
+  async activate(ctx: TurnContext, use: AbilityUse): Promise<ActivationResult> {
+    const user = use.user;
+    this.activeTurn = ctx.turn;
+
+    const roll = Math.floor(ctx.random() * 5); // 0~4
+    const lost = ctx.loseHp(user, roll, this.name, 1);
+    ctx.applyStatus(null, user, 'dealt_damage_increase', 1, 'next');
+    ctx.sealNextTurn(null, user, 'ABILITY', this.name);
+    ctx.emphasize(user, 'next');
+
+    return `${this.name}: 체력이 ${lost} 감소하고, 이번 턴 공격 성공시 균열을 부여합니다.`;
+  }
+
+  onAttackResolved(ctx: TurnContext, owner: Player, attack: Attack): void {
+    if (this.activeTurn === ctx.turn && attack.attacker === owner && attack.outcome === 'hit') {
+      ctx.applyStatus(owner, attack.target, 'crack', 1, 'now', this.name);
     }
   }
 
-  // 공격 성공시 타겟에게 균열 부여
-  async onAfterAttack(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    const data = event.data as AttackEvent;
-    
-    if (this.getTurn('crack_on_attack', currentTurn) && data.attacker === this.ownerId && data.attackSuccess) {
-      const target = data.targetPlayer;
-      if (target) {
-        this.applyStatusEffect(target.id, 'crack', 3, 1);
-        console.log(`[고통의 기억] ${target.name}에게 균열 부여`);
-      }
-    }
-  }
+  onTurnFinish(ctx: TurnContext, owner: Player): void {
+    this.turnsWithoutAttack = ctx.actionOf(owner) === 'ATTACK' ? 0 : this.turnsWithoutAttack + 1;
+    this.lastTurnHpLoss = ctx.damageTaken.get(owner) ?? 0;
 
-  // 다음 턴 가하는 피해 증가
-  async onBeforeAttack(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    const data = event.data as AttackEvent;
-    
-    if (this.getTurn('damage_boost', currentTurn) && data.attacker === this.ownerId) {
-      const boostAmount = this.getTurn('damage_boost', currentTurn) as number;
-      data.newDamage = (data.newDamage || data.damage) + boostAmount;
-      event.modified = true;
-      console.log(`[고통의 기억] ${this.ownerId} 피해 증가 ${boostAmount} 적용`);
+    if (!this.recoveryUsed && ctx.eliminated.some(player => player !== owner)) {
+      this.recoveryUsed = true;
+      const eliminatedCount = ctx.players.filter(player => player !== owner && player.status === PlayerStatus.DEAD).length;
+      ctx.heal(owner, 2 + eliminatedCount, `${this.name} 패시브`);
     }
   }
-} 
+}

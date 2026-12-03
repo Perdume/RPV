@@ -1,112 +1,82 @@
-import { BaseAbility } from './BaseAbility';
-import { AbilityContext, Player, ModifiableEvent, AttackEvent } from '../types/game.types';
+import { BaseAbility, ActivationResult } from './BaseAbility';
+import { Player } from '../types/game.types';
+import { TurnContext, AbilityUse, BasicActionType, PRIORITY } from '../engine/TurnContext';
 
+// 예측 입력: 공격 / 방어 / 회피 / 미행동 / 능력 (예: "공격", "능력", "회피, 능력")
+// - 공격 / 방어 / 회피 / 미행동 중 하나: 행동 예측 (미행동 = 패스를 고름, 무응답과 다름)
+// - 능력: 능력 사용 예측
+export function parsePrediction(input: string): { action?: BasicActionType; ability: boolean } {
+  const text = input.toUpperCase();
+  let action: BasicActionType | undefined;
+  if (/공격|ATTACK/.test(text)) action = 'ATTACK';
+  else if (/방어|DEFEND|DEF\b/.test(text)) action = 'DEFEND';
+  else if (/회피|EVADE/.test(text)) action = 'EVADE';
+  else if (/미행동|패스|PASS/.test(text)) action = 'PASS';
+  return { action, ability: /능력|ABILITY/.test(text) };
+}
+
+const PREDICTION_LABEL: Record<BasicActionType, string> = { ATTACK: '공격', DEFEND: '방어', EVADE: '회피', PASS: '미행동' };
+
+// 선제 예측 (디버프형) 2/2회
+// 사용 조건: 자신 이외의 대상 지정
+// 패시브: 연속 2턴 회피를 행동한다면 사용 가능 횟수를 1 얻습니다. (최대치 초과 불가)
+// 효과: 대상의 공격 / 방어 / 회피 행동중 하나, 그리고 능력 사용 여부를 예측합니다.
+// (입력: 공격 / 방어 / 회피 / 미행동 / 능력)
+// - 행동 예측 성공시: 대상의 행동을 실패시키고, 다음 턴 해당 행동을 봉인합니다.
+// - 능력 예측 성공시: 체력을 1 회복하고, 다음 턴 대상의 능력을 봉인합니다.
 export class PreemptivePrediction extends BaseAbility {
+  private evadeStreak = 0;
+
   constructor() {
-    super('preemptivePrediction', '선제 예측', '대상의 행동과 능력 사용을 예측하여 실패시킵니다.', 0, 2);
+    super('preemptivePrediction', '선제 예측', '대상의 행동과 능력 사용 여부를 예측합니다. 추가 입력: 공격 / 방어 / 회피 / 미행동 / 능력', 0, 2);
+    this.priority = PRIORITY.FAIL_ACTION;
   }
 
-  async execute(context: AbilityContext, parameters: Record<string, any> = {}): Promise<{ success: boolean; message: string; damage?: number; heal?: number; death?: boolean; target?: number }> {
-    const targetId = parameters.targetId;
-    const predictedAction = parameters.predictedAction; // 'ATTACK', 'DEFEND', 'EVADE'
-    const predictedAbility = parameters.predictedAbility; // true/false
-
-    if (!targetId) {
-      return { success: false, message: '대상을 지정해야 합니다.' };
-    }
-
-    if (targetId === this.ownerId) {
-      return { success: false, message: '자신을 대상으로 할 수 없습니다.' };
-    }
-
-    const target = context.players.find(p => p.id === targetId);
-    if (!target) {
-      return { success: false, message: '대상을 찾을 수 없습니다.' };
-    }
-
-    // 예측 정보 저장
-    this.setSession('prediction_target', targetId);
-    this.setSession('predicted_action', predictedAction);
-    this.setSession('predicted_ability', predictedAbility);
-    this.setTurn('prediction_active', true, context.currentTurn);
-
-    return {
-      success: true,
-      message: `${context.player.name}이(가) ${target.name}의 행동을 예측합니다!`,
-      target: targetId
-    };
+  checkRequirement(ctx: TurnContext, use: AbilityUse): string | null {
+    const targetError = this.requireOtherTarget(ctx, use);
+    if (targetError) return targetError;
+    const prediction = parsePrediction(use.input);
+    return prediction.action || prediction.ability ? null : '예측을 입력해야 합니다. (공격 / 방어 / 회피 / 미행동 / 능력)';
   }
 
-  // 패시브: 연속 2턴 회피를 행동한다면 사용 가능 횟수를 1 얻음
-  async onTurnEnd(event: ModifiableEvent): Promise<void> {
-    const player = this.getOwnerPlayer();
-    if (!player) return;
+  async activate(ctx: TurnContext, use: AbilityUse): Promise<ActivationResult> {
+    const user = use.user;
+    const target = ctx.byId(use.targets[0])!;
+    const prediction = parsePrediction(use.input);
+    const results: string[] = [];
 
-    const consecutiveEvadeTurns = this.getSession('consecutive_evade_turns') as number || 0;
-    
-    if (player.actionType === 'EVADE') {
-      const newCount = consecutiveEvadeTurns + 1;
-      this.setSession('consecutive_evade_turns', newCount);
-      
-      if (newCount >= 2) {
-        this.maxUses = Math.min(this.maxUses + 1, 2);
-        console.log(`[선제 예측] ${this.ownerId} 연속 ${newCount}턴 회피로 사용 횟수 1회 획득`);
-        this.setSession('consecutive_evade_turns', 0); // 리셋
-      }
-    } else {
-      // 회피가 아닌 행동을 하면 카운트 리셋
-      this.setSession('consecutive_evade_turns', 0);
-    }
-  }
-
-  // 예측 결과 확인 및 효과 적용
-  async onAfterAction(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    const data = event.data as any;
-    
-    if (!this.getTurn('prediction_active', currentTurn)) return;
-
-    const targetId = this.getSession('prediction_target') as number;
-    const predictedAction = this.getSession('predicted_action') as string;
-    const predictedAbility = this.getSession('predicted_ability') as boolean;
-
-    if (data.playerId !== targetId) return;
-
-    // 행동 예측 성공 체크
-    if (predictedAction && data.actionType === predictedAction) {
-      // 행동 예측 성공: 대상의 행동을 실패시키고 다음 턴 해당 행동 봉인
-      this.failAction(targetId, predictedAction);
-      this.sealAction(targetId, predictedAction, 1);
-      console.log(`[선제 예측] ${targetId}의 ${predictedAction} 행동 예측 성공! 행동 실패 및 다음 턴 봉인`);
-    }
-
-    // 능력 사용 예측 성공 체크
-    if (predictedAbility !== undefined) {
-      const actualAbilityUse = data.abilityId !== undefined;
-      if (predictedAbility === actualAbilityUse) {
-        // 능력 예측 성공: 체력 1 회복하고 다음 턴 대상의 능력 봉인
-        const ownerPlayer = this.getOwnerPlayer();
-        if (ownerPlayer) {
-          ownerPlayer.hp = Math.min(ownerPlayer.maxHp, ownerPlayer.hp + 1);
+    if (prediction.action) {
+      const intent = ctx.intentOf(target);
+      // 미행동 예측은 패스를 고른 경우에만 맞음 (무응답은 미행동이 아님)
+      const actual: BasicActionType | null = intent.responded ? intent.declaredAction : null;
+      if (prediction.action === actual) {
+        results.push(`행동 예측 성공 (${PREDICTION_LABEL[actual]})`);
+        if (actual !== 'PASS' && ctx.failAction(user, target, this.name)) {
+          ctx.sealNextTurn(user, target, actual, this.name);
         }
-        this.sealAbility(targetId, 1);
-        console.log(`[선제 예측] ${targetId}의 능력 사용 예측 성공! 체력 1 회복 및 다음 턴 능력 봉인`);
+      } else {
+        results.push('행동 예측 실패');
       }
     }
+
+    if (prediction.ability) {
+      if (ctx.usedAbility(target)) {
+        results.push('능력 예측 성공');
+        ctx.heal(user, 1, this.name);
+        ctx.sealNextTurn(user, target, 'ABILITY', this.name);
+      } else {
+        results.push('능력 예측 실패');
+      }
+    }
+
+    return `${this.name}: ${target.name} - ${results.join(', ')}`;
   }
 
-  private failAction(playerId: number, actionType: string): void {
-    // 행동 실패 처리 (실제로는 TurnProcessor에서 처리)
-    console.log(`[선제 예측] ${playerId}의 ${actionType} 행동 실패`);
+  onTurnFinish(ctx: TurnContext, owner: Player): void {
+    this.evadeStreak = ctx.actionOf(owner) === 'EVADE' ? this.evadeStreak + 1 : 0;
+    if (this.evadeStreak >= 2) {
+      this.evadeStreak = 0;
+      ctx.gainUses(owner, 1, `${this.name} 패시브`);
+    }
   }
-
-  private sealAction(playerId: number, actionType: string, duration: number): void {
-    // 행동 봉인 처리 (실제로는 TurnProcessor에서 처리)
-    console.log(`[선제 예측] ${playerId}의 ${actionType} 행동 ${duration}턴 봉인`);
-  }
-
-  private sealAbility(playerId: number, duration: number): void {
-    // 능력 봉인 처리 (실제로는 TurnProcessor에서 처리)
-    console.log(`[선제 예측] ${playerId}의 능력 ${duration}턴 봉인`);
-  }
-} 
+}

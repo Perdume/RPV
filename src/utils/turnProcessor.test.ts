@@ -267,8 +267,9 @@ describe('TurnProcessor (위키 규칙)', () => {
     it('집중 공격: 3명 이상의 공격 타겟이 되면 이번 턴 받는 피해 1 감소, 다음 턴 가하는 피해 1 증가', async () => {
       setup(4);
 
+      // 받는 피해 감소는 이번 턴 받는 "최종" 피해에 한 번 적용된다: 3 - 1 = 2
       const result = await processor.processTurn([attack(2, 1), attack(3, 1), attack(4, 1)]);
-      expect(byNumber(1).hp).toBe(7);
+      expect(byNumber(1).hp).toBe(5);
       expect(result.logs.some(log => log.startsWith('[집중 공격] P1'))).toBe(true);
       expect(emittedTypes()).toContain(GameEventType.FOCUS_ATTACK);
 
@@ -342,7 +343,7 @@ describe('TurnProcessor (위키 규칙)', () => {
       const result = await processor.processTurn([useAbility(1, 3, 'fateCross')]);
 
       expect(personA.id).toBe(1);
-      expect(result.logs).toContain('P1: 운명 교차를 사용할 수 없습니다.');
+      expect(result.logs).toContain('P1: 운명 교차을(를) 사용할 수 없습니다.');
     });
 
     it('초반 보호 선택 2: 특수형 능력(운명 교차, 심판자 제외)으로 교체한다', async () => {
@@ -383,11 +384,12 @@ describe('TurnProcessor (위키 규칙)', () => {
       setup(3, 5, { 1: { abilityUses: 1 } });
       expect(abilityManager.assignAbility(1, '다중 타격')).toBe('multipleStrike');
 
-      await processor.processTurn([useAbility(1, 2, 'multipleStrike')]);
+      // P3는 방어 → 다중 타격의 추가 공격은 방어 / 회피를 하지 않은 P2에게
+      await processor.processTurn([useAbility(1, 2, 'multipleStrike'), attack(1, 3), defend(3)]);
       expect(byNumber(2).hp).toBe(6);
       expect(byNumber(1).abilityUses).toBe(0);
 
-      const result = await processor.processTurn([useAbility(1, 2, 'multipleStrike')]);
+      const result = await processor.processTurn([useAbility(1, 2, 'multipleStrike'), attack(1, 3), defend(3)]);
       expect(byNumber(2).hp).toBe(6);
       expect(result.logs).toContain('P1: 남은 능력 사용 횟수가 없습니다.');
     });
@@ -406,7 +408,7 @@ describe('TurnProcessor (위키 규칙)', () => {
       setup(3, 5, { 1: { abilityUses: 2 } });
       abilityManager.assignAbility(1, 'multipleStrike');
 
-      await processor.processTurn([useAbility(1, 1, '1 -> 2')]);
+      await processor.processTurn([useAbility(1, 1, '1 -> 2'), attack(1, 3), defend(3)]);
 
       expect(byNumber(2).hp).toBe(6);
       expect(byNumber(1).abilityUses).toBe(1);

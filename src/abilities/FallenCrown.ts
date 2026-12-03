@@ -7,6 +7,7 @@ export class FallenCrown extends BaseAbility {
 
   constructor() {
     super('fallenCrown', '무너져내린 왕관', '플레이어를 강조하여 신하로 만듭니다.', 0, Infinity);
+    this.unlimited = true; // 명세: 무제한 (나머지 효과는 명세가 가려져 있어 기존 구현 유지)
   }
 
   async execute(context: AbilityContext, parameters: Record<string, any> = {}): Promise<{ success: boolean; message: string; damage?: number; heal?: number; death?: boolean; target?: number }> {

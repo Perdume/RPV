@@ -1,160 +1,79 @@
-import { BaseAbility } from './BaseAbility';
-import { AbilityContext, Player, ModifiableEvent, AttackEvent, PlayerStatus } from '../types/game.types';
+import { BaseAbility, ActivationResult } from './BaseAbility';
+import { Player, PlayerStatus } from '../types/game.types';
+import { TurnContext, AbilityUse, PRIORITY } from '../engine/TurnContext';
 
+const ELIMINATIONS_PER_USE = 3;
+
+// 원귀 강령 (디버프형) 2/2회
+// 사용 조건: 탈락한 플레이어 지정
+// 패시브: 원귀 이외의 플레이어가 3명 탈락할 때마다 사용 가능 횟수를 1회 얻습니다. (최대치 초과 불가)
+// 효과: 해당 플레이어를 원귀로서 부활시켜 게임에 참가시킵니다. 원귀는 이하의 특징을 갖습니다.
+// - 체력 1
+// - 체력을 변동시키는 능력의 영향을 받지 않음
+// - 매 턴 방어 / 회피를 사용하지 않은 무작위 플레이어를 공격함
 export class GhostSummoning extends BaseAbility {
-  private ghostCount: number = 0; // 원귀가 아닌 플레이어 탈락 카운트
+  private ghosts = new Map<Player, number>(); // 원귀 → 참가하는 턴
+  private eliminations = 0;
 
   constructor() {
     super('ghostSummoning', '원귀 강령', '탈락한 플레이어를 원귀로 부활시킵니다.', 0, 2);
+    this.priority = PRIORITY.NORMAL;
+    this.activeWhileOwnerDead = true; // 소환한 원귀는 주인이 탈락해도 남음
   }
 
-  async execute(context: AbilityContext, parameters: Record<string, any> = {}): Promise<{ success: boolean; message: string; damage?: number; heal?: number; death?: boolean; target?: number }> {
-    const targetId = parameters.targetId;
-    if (!targetId) {
-      return { success: false, message: '탈락한 플레이어를 지정해야 합니다.' };
-    }
+  checkRequirement(ctx: TurnContext, use: AbilityUse): string | null {
+    if (use.user.status === PlayerStatus.DEAD) return '탈락한 상태에서는 사용할 수 없습니다.';
+    const target = ctx.byId(use.targets[0]);
+    if (!target || target.status !== PlayerStatus.DEAD) return '탈락한 플레이어를 지정해야 합니다.';
+    return null;
+  }
 
-    const target = context.players.find(p => p.id === targetId);
-    if (!target) {
-      return { success: false, message: '대상을 찾을 수 없습니다.' };
-    }
-
-    // 탈락한 플레이어인지 확인
-    if (target.status !== PlayerStatus.DEAD) {
-      return { success: false, message: '탈락한 플레이어만 부활시킬 수 있습니다.' };
-    }
-
-    // 원귀가 아닌지 확인
-    if (target.isGhost) {
-      return { success: false, message: '이미 원귀입니다.' };
-    }
-
-    // 원귀로 부활
+  async activate(ctx: TurnContext, use: AbilityUse): Promise<ActivationResult> {
+    const target = ctx.byId(use.targets[0])!;
     target.status = PlayerStatus.ALIVE;
     target.hp = 1;
-    target.maxHp = 1;
     target.isGhost = true;
-
-    // 원귀 특성 적용
-    this.applyGhostProperties(target);
-
-    return {
-      success: true,
-      message: `${context.player.name}이(가) ${target.name}을 원귀로 부활시킵니다!`,
-      target: targetId
-    };
+    ctx.statusEffects.clearPlayerStatusEffects(target.id);
+    ctx.applyStatus(null, target, 'ghost');
+    this.ghosts.set(target, ctx.turn + 1);
+    return `${this.name}: ${target.name}을(를) 원귀로서 부활시킵니다. 다음 턴부터 게임에 참가합니다.`;
   }
 
-  // 패시브: 원귀가 아닌 플레이어가 3명 탈락할 때마다 사용 가능 횟수를 1회 얻음
-  async onAfterDeath(event: ModifiableEvent): Promise<void> {
-    const data = event.data as any;
-    const deadPlayer = data.player;
-    
-    if (deadPlayer && !deadPlayer.isGhost) {
-      this.ghostCount++;
-      
-      if (this.ghostCount % 3 === 0) {
-        this.maxUses = Math.min(this.maxUses + 1, 2);
-        console.log(`[원귀 강령] 원귀가 아닌 플레이어 ${this.ghostCount}명 탈락으로 사용 횟수 1회 획득`);
-      }
+  onTurnBegin(ctx: TurnContext, owner: Player): void {
+    for (const ghost of this.livingGhosts(ctx)) {
+      ctx.flags(ghost).hpAbilityImmune = true;
     }
   }
 
-  // 원귀 특성 적용
-  private applyGhostProperties(ghost: Player): void {
-    // 체력을 변동시키는 능력의 영향을 받지 않음
-    ghost.isInvincible = false; // 무적은 아님
-    ghost.customFlags = ghost.customFlags || new Map();
-    ghost.customFlags.set('ghost_immune_to_hp_changes', true);
-    
-    // 매 턴 방어/회피 사용하지 않은 무작위 플레이어 공격
-    this.setSession('ghost_auto_attack', {
-      ghostId: ghost.id,
-      active: true
-    });
-    
-    console.log(`[원귀 강령] ${ghost.name}이 원귀로 부활했습니다.`);
-  }
-
-  // 원귀의 자동 공격 처리
-  async onTurnStart(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    const ghostData = this.getSession('ghost_auto_attack') as any;
-    
-    if (ghostData && ghostData.active) {
-      const ghost = this.findPlayer(ghostData.ghostId);
-      if (ghost && ghost.status === PlayerStatus.ALIVE && ghost.isGhost) {
-        await this.executeGhostAttack(ghost, currentTurn);
-      }
-    }
-  }
-
-  // 원귀의 무작위 공격 실행
-  private async executeGhostAttack(ghost: Player, currentTurn: number): Promise<void> {
-    const players = this.getSession('players') as Player[] || [];
-    
-    // 방어/회피 사용하지 않은 생존 플레이어들 필터링
-    const availableTargets = players.filter(p => 
-      p.id !== ghost.id && 
-      p.status === PlayerStatus.ALIVE && 
-      !p.isGhost &&
-      p.actionType !== 'DEFEND' && 
-      p.actionType !== 'EVADE'
-    );
-
-    if (availableTargets.length > 0) {
-      // 무작위 타겟 선택
-      const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
-      
-      // 1 데미지 공격
-      randomTarget.hp = Math.max(0, randomTarget.hp - 1);
-      randomTarget.wasAttacked = true;
-      
-      // 사망 체크
-      if (randomTarget.hp <= 0) {
-        randomTarget.status = PlayerStatus.DEAD;
-        console.log(`[원귀 강령] ${ghost.name}의 공격으로 ${randomTarget.name}이 탈락했습니다.`);
+  // 원귀는 매 턴 방어 / 회피를 사용하지 않은 무작위 플레이어를 공격
+  onAbilitiesResolved(ctx: TurnContext, owner: Player): void {
+    for (const ghost of this.livingGhosts(ctx)) {
+      if ((this.ghosts.get(ghost) ?? Infinity) > ctx.turn) continue;
+      const candidates = ctx.alive().filter(player => {
+        const action = ctx.actionOf(player);
+        return player !== ghost && action !== 'DEFEND' && action !== 'EVADE';
+      });
+      const target = ctx.pick(candidates);
+      if (target) {
+        ctx.changeAction(null, ghost, 'ATTACK', [target.id], '원귀');
       } else {
-        console.log(`[원귀 강령] ${ghost.name}이 ${randomTarget.name}을 공격했습니다.`);
+        ctx.changeAction(null, ghost, 'PASS', [], '원귀');
       }
     }
   }
 
-  // 체력 변동 능력으로부터 보호
-  async onBeforeHeal(event: ModifiableEvent): Promise<void> {
-    const data = event.data as any;
-    const target = this.findPlayer(data.targetId);
-    
-    if (target && target.isGhost && target.customFlags?.get('ghost_immune_to_hp_changes')) {
-      event.cancelled = true;
-      console.log(`[원귀 강령] ${target.name}은 체력 변동 능력의 영향을 받지 않습니다.`);
+  onTurnFinish(ctx: TurnContext, owner: Player): void {
+    for (const ghost of [...this.ghosts.keys()]) {
+      if (ghost.status === PlayerStatus.DEAD) this.ghosts.delete(ghost);
+    }
+    this.eliminations += ctx.eliminated.filter(player => !player.isGhost).length;
+    while (this.eliminations >= ELIMINATIONS_PER_USE) {
+      this.eliminations -= ELIMINATIONS_PER_USE;
+      if (owner.status !== PlayerStatus.DEAD) ctx.gainUses(owner, 1, `${this.name} 패시브`);
     }
   }
 
-  async onBeforeAttack(event: ModifiableEvent): Promise<void> {
-    const data = event.data as AttackEvent;
-    const target = this.findPlayer(data.target);
-    
-    if (target && target.isGhost && target.customFlags?.get('ghost_immune_to_hp_changes')) {
-      // 체력 감소는 허용하되, 체력 증가 능력은 무시
-      // 공격은 정상적으로 처리됨
-    }
+  private livingGhosts(ctx: TurnContext): Player[] {
+    return [...this.ghosts.keys()].filter(ghost => ctx.isAlive(ghost));
   }
-
-  private findPlayer(playerId: number): Player | null {
-    // GameState에서 플레이어 찾기 (의존성 주입 필요)
-    return null; // 실제 구현에서는 GameState 참조
-  }
-
-  // 원귀 통계 조회
-  getGhostStats(): { totalGhosts: number; activeGhosts: number } {
-    const players = this.getSession('players') as Player[] || [];
-    const ghosts = players.filter(p => p.isGhost);
-    const activeGhosts = ghosts.filter(p => p.status === PlayerStatus.ALIVE);
-    
-    return {
-      totalGhosts: ghosts.length,
-      activeGhosts: activeGhosts.length
-    };
-  }
-} 
+}

@@ -31,6 +31,7 @@ export class StatusEffectManager {
   private currentTurn: number = 0; // 🆕 추가
   private players: Player[] = []; // 상태이상 피해 적용 대상 (TurnProcessor가 동기화)
   private pendingLogs: string[] = []; // 턴 로그에 남길 상태이상 결과
+  private statusDamage: Array<{ playerId: number; amount: number; source: string }> = []; // 이번 턴 상태이상 피해
   // 다음 턴 등 지정한 턴 시작 시 부여할 상태이상
   private scheduledEffects: Array<{ playerId: number; effectId: StatusEffectId; turn: number; duration: number; stacks: number }> = [];
 
@@ -107,20 +108,13 @@ export class StatusEffectManager {
       maxStacks: 20
     });
 
-    // 전의 상실
+    // 전의 상실 (3의 배수 턴 효과는 전의 상실 능력 패시브가 처리)
     this.effectDefinitions.set('will_loss', {
       id: 'will_loss',
       name: '전의 상실',
-      description: '3의 배수 턴마다 디버프를 받습니다.',
+      description: '3의 배수 턴 시작시마다 "가하는 피해 1 감소" 또는 "받는 피해 1 증가"를 얻습니다.',
       type: 'debuff',
-      stackable: false,
-      onTurnStart: (playerId: number, stacks: number) => {
-        if (this.currentTurn % 3 === 0) {
-          // 가하는 피해 1 감소 또는 받는 피해 1 증가
-          const effect = Math.random() < 0.5 ? 'damage_reduction' : 'damage_increase';
-          this.applyStatusEffect(playerId, effect, 1, 1);
-        }
-      }
+      stackable: false
     });
 
     // 가하는 피해 감소
@@ -162,6 +156,71 @@ export class StatusEffectManager {
       stackable: true,
       maxStacks: 5
     });
+
+    // 봉인 (이번 턴 해당 행동/능력 사용 불가)
+    const seals: Array<[StatusEffectId, string, string]> = [
+      ['ability_seal', '능력 봉인', '이번 턴 능력을 사용할 수 없습니다. 패시브는 봉인되지 않습니다.'],
+      ['attack_seal', '공격 행동 봉인', '이번 턴 공격을 행동할 수 없습니다.'],
+      ['defend_seal', '방어 행동 봉인', '이번 턴 방어를 행동할 수 없습니다.'],
+      ['evade_seal', '회피 행동 봉인', '이번 턴 회피를 행동할 수 없습니다.']
+    ];
+    for (const [id, name, description] of seals) {
+      this.effectDefinitions.set(id, { id, name, description, type: 'debuff', stackable: false });
+    }
+
+    // 강조
+    this.effectDefinitions.set('emphasis', {
+      id: 'emphasis',
+      name: '강조',
+      description: '전체 로그에서 자신의 번호가 따옴표로 강조되어 표시됩니다.',
+      type: 'neutral',
+      stackable: false
+    });
+
+    // 패스코인 (심판자)
+    this.effectDefinitions.set('pass_coin', {
+      id: 'pass_coin',
+      name: '패스코인',
+      description: '행동을 하면 즉시 제거됩니다. 수치가 3이 되면 받는 피해가 100으로 고정됩니다.',
+      type: 'neutral',
+      stackable: true,
+      maxStacks: 99
+    });
+
+    // 원귀
+    this.effectDefinitions.set('ghost', {
+      id: 'ghost',
+      name: '원귀',
+      description: '체력을 변동시키는 능력의 영향을 받지 않으며, 매 턴 방어/회피를 사용하지 않은 무작위 플레이어를 공격합니다.',
+      type: 'neutral',
+      stackable: false
+    });
+  }
+
+  // 부정적 상태이상인지 (양자화 등 "모든 부정적 상태이상 제거"에 사용)
+  public isNegative(effectId: string): boolean {
+    return this.effectDefinitions.get(effectId as StatusEffectId)?.type === 'debuff';
+  }
+
+  // 플레이어의 모든 부정적 상태이상 제거 (예약된 것은 유지)
+  public removeNegativeEffects(playerId: number): string[] {
+    const removed = this.getPlayerStatusEffects(playerId).filter(effect => this.isNegative(effect.id));
+    for (const effect of removed) {
+      this.removeStatusEffect(playerId, effect.id);
+    }
+    return removed.map(effect => effect.name);
+  }
+
+  // 지정한 턴에 부여될 예정인 상태이상이 있는지
+  public isScheduled(playerId: number, effectId: StatusEffectId, turn: number): boolean {
+    return this.scheduledEffects.some(s => s.playerId === playerId && s.effectId === effectId && s.turn === turn);
+  }
+
+  // 상태이상 피해 기록 (균열 등): 기록을 가져오고 비움
+  public drainStatusDamage(): Array<{ playerId: number; amount: number; source: string }> {
+    const records = this.statusDamage;
+    this.statusDamage = [];
+    return records;
   }
 
   // 🆕 상태이상 적용 (타입 안전)
@@ -325,6 +384,7 @@ export class StatusEffectManager {
 
     const oldHp = player.hp;
     player.hp = Math.max(0, player.hp - damage);
+    this.statusDamage.push({ playerId, amount: oldHp - player.hp, source });
     this.pendingLogs.push(`[${source}] ${player.name}이(가) ${source}(으)로 ${damage}의 피해를 받았습니다. (체력: ${oldHp} → ${player.hp})`);
   }
 
@@ -446,6 +506,7 @@ export class StatusEffectManager {
     this.effects.clear();
     this.scheduledEffects = [];
     this.pendingLogs = [];
+    this.statusDamage = [];
   }
 
   // 특정 플레이어의 모든 상태이상 초기화

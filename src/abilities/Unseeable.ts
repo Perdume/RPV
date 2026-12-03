@@ -1,126 +1,65 @@
-import { BaseAbility } from './BaseAbility';
-import { AbilityContext, Player, ModifiableEvent, AttackEvent } from '../types/game.types';
+import { BaseAbility, ActivationResult } from './BaseAbility';
+import { Player } from '../types/game.types';
+import { TurnContext, AbilityUse, PRIORITY } from '../engine/TurnContext';
 
+// 직시 불가 (디버프형) 1/2회
+// 사용 조건: 자신 이외의 대상 지정
+// 패시브:
+// 1. 자신이 능력의 영향을 받는다면, 그 능력 사용이 전체 로그에 나타납니다.
+// 2. 자신이 다른 능력의 영향을 누적 2회 받을 때마다 사용 가능 횟수를 1회 얻습니다. (최대치 초과 불가)
+// 효과: 대상의 이번 행동을 실패시킵니다. 이번 턴 자신이 다른 플레이어에게 피해를 받거나 능력의 영향을
+// 받았다면, 이하의 효과를 대상과 해당 플레이어들에게 추가로 전부 적용합니다.
+// - 1의 피해 / 전체 로그상 나타난 행동을 다음 턴에 봉인 / 이번 턴 강조 / 다음 턴 능력 봉인 / 다음 턴 받는 피해 1 증가
 export class Unseeable extends BaseAbility {
-  private abilityEffectCount: number = 0; // 다른 능력의 영향을 받은 횟수
+  private timesAffected = 0;
+  private activeTurn: number | null = null;
+  private target: Player | null = null;
 
   constructor() {
-    super('unseeable', '직시 불가', '대상의 행동을 실패시키고 복합 조건부 효과를 적용합니다.', 0, 3);
+    super('unseeable', '직시 불가', '대상의 행동을 실패시키고, 자신에게 피해나 능력을 준 플레이어에게 보복합니다.', 0, 2);
+    this.startUses = 1;
+    this.priority = PRIORITY.FAIL_ACTION;
   }
 
-  async execute(context: AbilityContext, parameters: Record<string, any> = {}): Promise<{ success: boolean; message: string; damage?: number; heal?: number; death?: boolean; target?: number }> {
-    const targetId = parameters.targetId;
-    if (!targetId) {
-      return { success: false, message: '대상을 지정해야 합니다.' };
+  onAffectedByAbility(ctx: TurnContext, owner: Player, source: Player): void {
+    ctx.revealAbility(source);
+    this.timesAffected++;
+    if (this.timesAffected % 2 === 0) {
+      ctx.gainUses(owner, 1, `${this.name} 패시브`);
     }
-
-    if (targetId === this.ownerId) {
-      return { success: false, message: '자신을 대상으로 할 수 없습니다.' };
-    }
-
-    const target = context.players.find(p => p.id === targetId);
-    if (!target) {
-      return { success: false, message: '대상을 찾을 수 없습니다.' };
-    }
-
-    // 대상의 행동을 실패시킴
-    this.setTurn('action_fail', true, context.currentTurn);
-    this.setSession('fail_target', targetId);
-
-    return {
-      success: true,
-      message: `${context.player.name}이(가) ${target.name}의 행동을 실패시킵니다!`,
-      target: targetId
-    };
   }
 
-  // 패시브 1: 자신이 능력의 영향을 받는다면, 그 능력 사용이 전체 로그에 나타남
-  async onBeforeStatusEffectApplied(event: ModifiableEvent): Promise<void> {
-    const data = event.data as any;
-    if (data.targetId === this.ownerId) {
-      // 능력 사용을 전체 로그에 공개
-      const turnProcessor = this.getTurnProcessor();
-      if (turnProcessor) {
-        turnProcessor.revealAbilityUse(data.sourceId, this.getSession('current_turn') as number || 0);
+  checkRequirement(ctx: TurnContext, use: AbilityUse): string | null {
+    return this.requireOtherTarget(ctx, use);
+  }
+
+  async activate(ctx: TurnContext, use: AbilityUse): Promise<ActivationResult> {
+    const target = ctx.byId(use.targets[0])!;
+    this.activeTurn = ctx.turn;
+    this.target = target;
+    ctx.failAction(use.user, target, this.name);
+    return `${this.name}: ${target.name}의 행동을 실패시킵니다.`;
+  }
+
+  onBeforeDamage(ctx: TurnContext, owner: Player): void {
+    if (this.activeTurn !== ctx.turn || !this.target) return;
+
+    const offenders = [...ctx.damageSourcesOf(owner), ...ctx.abilitySourcesOf(owner)];
+    if (offenders.length === 0) return;
+
+    for (const player of new Set([this.target, ...offenders])) {
+      if (player === owner || !ctx.isAlive(player)) continue;
+      if (!ctx.affect(owner, player, this.name)) continue;
+
+      ctx.dealDamage(owner, player, 1, this.name);
+      const intent = ctx.intentOf(player);
+      const loggedAction = intent.action;
+      if (loggedAction !== 'PASS' && !intent.failed && !ctx.flags(player).hidden) {
+        ctx.sealNextTurn(owner, player, loggedAction, this.name);
       }
-      console.log(`[직시 불가] ${this.ownerId} 능력 영향으로 ${data.sourceId}의 능력 사용 공개`);
+      ctx.emphasize(player);
+      ctx.sealNextTurn(owner, player, 'ABILITY', this.name);
+      ctx.applyStatus(owner, player, 'damage_increase', 1, 'next', this.name);
     }
   }
-
-  // 패시브 2: 자신이 다른 능력의 영향을 누적 2회 받을 때마다 사용 가능 횟수를 1회 얻음
-  async onAfterStatusEffectApplied(event: ModifiableEvent): Promise<void> {
-    const data = event.data as any;
-    if (data.targetId === this.ownerId) {
-      this.abilityEffectCount++;
-      
-      if (this.abilityEffectCount % 2 === 0) {
-        this.maxUses = Math.min(this.maxUses + 1, 3);
-        console.log(`[직시 불가] ${this.ownerId} 능력 영향 ${this.abilityEffectCount}회로 사용 횟수 1회 획득`);
-      }
-    }
-  }
-
-  // 대상의 행동 실패 처리
-  async onBeforeAction(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    const data = event.data as any;
-    const failTarget = this.getSession('fail_target') as number;
-    
-    if (this.getTurn('action_fail', currentTurn) && data.playerId === failTarget) {
-      event.cancelled = true;
-      console.log(`[직시 불가] ${failTarget}의 행동 실패`);
-    }
-  }
-
-  // 복합 조건부 효과: 이번 턴 자신이 다른 플레이어에게 피해를 받거나 능력의 영향을 받았다면 추가 효과 적용
-  async onAfterAction(event: ModifiableEvent): Promise<void> {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    const data = event.data as any;
-    const failTarget = this.getSession('fail_target') as number;
-    
-    if (this.getTurn('action_fail', currentTurn) && failTarget) {
-      // 자신이 피해를 받았는지 또는 능력의 영향을 받았는지 확인
-      const wasDamaged = this.getSession('was_damaged') as boolean || false;
-      const wasAffectedByAbility = this.getSession('was_affected_by_ability') as boolean || false;
-      
-      if (wasDamaged || wasAffectedByAbility) {
-        // 추가 효과 적용
-        this.applyAdditionalEffects(failTarget);
-        console.log(`[직시 불가] ${this.ownerId} 조건 충족으로 ${failTarget}에게 추가 효과 적용`);
-      }
-    }
-  }
-
-  private applyAdditionalEffects(targetId: number): void {
-    // 1. 1의 피해를 가함
-    const target = this.findPlayer(targetId);
-    if (target) {
-      target.hp = Math.max(0, target.hp - 1);
-    }
-    
-    // 2. 전체 로그상 나타난 행동을 다음 턴에 봉인
-    this.setSession('seal_action_next_turn', {
-      targetId,
-      turn: (this.getSession('current_turn') as number || 0) + 1
-    });
-    
-    // 3. 다음 턴 능력을 봉인
-    this.setSession('seal_ability_next_turn', {
-      targetId,
-      turn: (this.getSession('current_turn') as number || 0) + 1
-    });
-    
-    // 4. 다음 턴 "받는 피해 1 증가" 상태이상 부여
-    this.applyStatusEffect(targetId, 'damage_increase', 1, 1);
-  }
-
-  private findPlayer(playerId: number): Player | null {
-    // GameState에서 플레이어 찾기 (의존성 주입 필요)
-    return null; // 실제 구현에서는 GameState 참조
-  }
-
-  private getTurnProcessor(): any {
-    // TurnProcessor 인스턴스 접근 (의존성 주입 필요)
-    return null; // 실제 구현에서는 의존성 주입으로 해결
-  }
-} 
+}

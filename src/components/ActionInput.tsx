@@ -2,9 +2,10 @@ import React, { useState } from 'react';
 import styled from 'styled-components';
 import { theme } from '../styles/theme';
 import { Player, PlayerAction, PlayerStatus } from '../types/game.types';
-import { FATE_CROSS_TURN_FLAG } from '../utils/turnProcessor';
+import { FATE_CROSS_TURN_FLAG, CAN_USE_ABILITY_WHILE_DEAD_FLAG } from '../engine/TurnContext';
 
-type BasicAction = 'ATTACK' | 'DEFEND' | 'EVADE' | 'PASS';
+// NONE = 무응답 (입력 없음, 심판자 패스코인 대상) / PASS = 미행동 (아무것도 하지 않기로 결정)
+type BasicAction = 'NONE' | 'ATTACK' | 'DEFEND' | 'EVADE' | 'PASS';
 
 // 플레이어별 입력 상태
 interface PlayerDraft {
@@ -23,13 +24,14 @@ interface ActionInputProps {
 }
 
 const ACTION_OPTIONS: Array<{ value: BasicAction; label: string }> = [
+  { value: 'NONE', label: '무응답' },
+  { value: 'PASS', label: '미행동 (패스)' },
   { value: 'ATTACK', label: '공격' },
   { value: 'DEFEND', label: '방어' },
-  { value: 'EVADE', label: '회피' },
-  { value: 'PASS', label: '패스' }
+  { value: 'EVADE', label: '회피' }
 ];
 
-const EMPTY_DRAFT: PlayerDraft = { action: 'PASS', useAbility: false, abilityInput: '' };
+const EMPTY_DRAFT: PlayerDraft = { action: 'NONE', useAbility: false, abilityInput: '' };
 
 const Container = styled.div`
   display: flex;
@@ -148,9 +150,15 @@ const Button = styled.button`
 
 const canDefend = (player: Player): boolean => player.defenseGauge > 0 && !player.isDefenseSealed;
 
-// 능력 봉인 중에는 사용 불가 (양자화는 봉인 상태에서도 사용 가능)
+// 사용 가능 횟수가 남았거나 무제한(-1)이면 사용 가능. 봉인 등 나머지 조건은 각 능력이 턴 처리 때 판정한다.
 const canUseAbility = (player: Player): boolean =>
-  !!player.abilityId && player.abilityUses > 0 && (!player.isAbilitySealed || player.abilityId === 'quantumization');
+  !!player.abilityId && (player.abilityUses !== 0 || isActingWhileDead(player));
+
+// 죽은 척처럼 탈락 상태에서도 능력을 쓸 수 있는 플레이어
+const isActingWhileDead = (player: Player): boolean =>
+  player.status === PlayerStatus.DEAD && !!player.customFlags?.get(CAN_USE_ABILITY_WHILE_DEAD_FLAG);
+
+const usesLabel = (player: Player): string => (player.abilityUses < 0 ? '무제한' : `${player.abilityUses}회`);
 
 const hasFateCross = (player: Player, turn: number): boolean =>
   player.customFlags?.get(FATE_CROSS_TURN_FLAG) === turn;
@@ -161,11 +169,11 @@ const playerLabel = (player: Player): string =>
 const parseOptionalNumber = (value: string): number | undefined => value === '' ? undefined : Number(value);
 
 // 입력 상태를 엔진 행동으로 변환 (능력이 기본 행동보다 먼저 처리되도록 앞에 둠)
-function buildActions(alivePlayers: Player[], drafts: Record<number, PlayerDraft>, currentTurn: number): PlayerAction[] {
+function buildActions(actingPlayers: Player[], drafts: Record<number, PlayerDraft>, currentTurn: number): PlayerAction[] {
   const abilityActions: PlayerAction[] = [];
   const basicActions: PlayerAction[] = [];
 
-  for (const player of alivePlayers) {
+  for (const player of actingPlayers) {
     const draft = drafts[player.id] ?? EMPTY_DRAFT;
 
     if (hasFateCross(player, currentTurn) && draft.fateCrossTargetId !== undefined) {
@@ -182,6 +190,9 @@ function buildActions(alivePlayers: Player[], drafts: Record<number, PlayerDraft
         abilityInput: draft.abilityInput.trim() || undefined
       });
     }
+
+    if (isActingWhileDead(player)) continue; // 탈락 상태에서는 능력만 사용
+    if (draft.action === 'NONE') continue;    // 무응답: 기본 행동 입력 없음
 
     basicActions.push({
       playerId: player.id,
@@ -218,12 +229,13 @@ export const ActionInput: React.FC<ActionInputProps> = ({ players, currentTurn, 
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const alivePlayers = players.filter(p => p.status !== PlayerStatus.DEAD);
+  const actingPlayers = players.filter(p => p.status !== PlayerStatus.DEAD || isActingWhileDead(p));
 
   const updateDraft = (playerId: number, changes: Partial<PlayerDraft>) => {
     setDrafts(prev => ({ ...prev, [playerId]: { ...(prev[playerId] ?? EMPTY_DRAFT), ...changes } }));
   };
 
-  const actions = buildActions(alivePlayers, drafts, currentTurn);
+  const actions = buildActions(actingPlayers, drafts, currentTurn);
 
   const missingTargets = alivePlayers.filter(player => {
     const draft = drafts[player.id];
@@ -258,12 +270,13 @@ export const ActionInput: React.FC<ActionInputProps> = ({ players, currentTurn, 
         <TurnBadge>턴 {currentTurn}</TurnBadge>
       </Heading>
 
-      {alivePlayers.map(player => {
+      {actingPlayers.map(player => {
         const draft = drafts[player.id] ?? EMPTY_DRAFT;
+        const actsWhileDead = isActingWhileDead(player);
         const attackTargets = alivePlayers.filter(p => p.id !== player.id);
         const abilityUsable = canUseAbility(player);
         const abilityLabel = player.abilityId
-          ? `능력: ${player.ability} (${player.abilityUses}회)`
+          ? `능력: ${player.ability} (${usesLabel(player)})`
           : '능력 없음';
 
         return (
@@ -273,6 +286,7 @@ export const ActionInput: React.FC<ActionInputProps> = ({ players, currentTurn, 
               <Select
                 aria-label={`${player.name} 행동`}
                 value={draft.action}
+                disabled={actsWhileDead}
                 onChange={(e) => updateDraft(player.id, { action: e.target.value as BasicAction })}
               >
                 {ACTION_OPTIONS.map(option => (
@@ -288,7 +302,7 @@ export const ActionInput: React.FC<ActionInputProps> = ({ players, currentTurn, 
               <Select
                 aria-label={`${player.name} 공격 대상`}
                 value={draft.targetId ?? ''}
-                disabled={draft.action !== 'ATTACK'}
+                disabled={actsWhileDead || draft.action !== 'ATTACK'}
                 onChange={(e) => updateDraft(player.id, { targetId: parseOptionalNumber(e.target.value) })}
               >
                 <option value="">공격 대상</option>
@@ -349,7 +363,7 @@ export const ActionInput: React.FC<ActionInputProps> = ({ players, currentTurn, 
         );
       })}
 
-      <LogPreview>{logLines.length > 0 ? logLines.join('\n') : '입력된 행동이 없습니다. (모두 패스)'}</LogPreview>
+      <LogPreview>{logLines.length > 0 ? logLines.join('\n') : '입력된 행동이 없습니다. (모두 무응답)'}</LogPreview>
       {(validationError || submitError) && <ErrorText>{validationError ?? submitError}</ErrorText>}
       <Button onClick={handleSubmit} disabled={isProcessing || !!validationError || alivePlayers.length === 0}>
         {isProcessing ? '처리 중...' : '턴 처리하기'}
