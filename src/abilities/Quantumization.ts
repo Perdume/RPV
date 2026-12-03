@@ -1,59 +1,29 @@
-import { BaseAbility } from './BaseAbility';
-import { AbilityContext, TypedModifiableEvent, TurnStartEvent, AttackEvent, StatusEffectEvent, StatusEffectId } from '../types/game.types';
+import { BaseAbility, ActivationResult } from './BaseAbility';
+import { TurnContext, AbilityUse, PRIORITY } from '../engine/TurnContext';
 
+// 양자화 (공격형) 3/3회
+// 사용 조건: 없음
+// 효과: 이 능력은 봉인된 상태에서도 사용할 수 있습니다. 이번 턴, 자신의 모든 부정적 상태이상을 제거하며
+// 이하의 효과를 전부 얻습니다.
+// - 이번 턴 강조됩니다.
+// - 다른 플레이어들이 사용한 능력의 영향을 받지 않습니다.
+// - 자신의 공격 행동은 타겟의 방어 / 회피 행동 및 받는 피해 감소 계열 효과를 무시합니다.
 export class Quantumization extends BaseAbility {
   constructor() {
-    super('quantumization', '양자화', '봉인된 상태에서도 사용 가능한 특수 능력입니다.', 0, 3);
+    super('quantumization', '양자화', '봉인된 상태에서도 사용 가능. 부정적 상태이상을 제거하고 능력 면역, 방어 / 회피 / 피해 감소를 무시하는 공격을 얻습니다.', 0, 3);
+    this.priority = PRIORITY.IMMUNITY;
+    this.usableWhileSealed = true;
   }
 
-  async execute(context: AbilityContext, parameters: Record<string, any> = {}): Promise<{ success: boolean; message: string; damage?: number; heal?: number; death?: boolean; target?: number }> {
-    const player = context.player;
+  async activate(ctx: TurnContext, use: AbilityUse): Promise<ActivationResult> {
+    const user = use.user;
+    const removed = ctx.statusEffects.removeNegativeEffects(user.id);
+    ctx.emphasize(user);
+    const flags = ctx.flags(user);
+    flags.abilityImmune = true;
+    flags.pierce = true;
 
-    // 모든 부정적 상태이상 제거
-    const negativeEffects = context.statusEffectManager.getPlayerStatusEffects(player.id)
-      .filter((effect: any) => effect.type === 'debuff');
-    
-    negativeEffects.forEach((effect: any) => {
-      context.statusEffectManager.removeStatusEffect(player.id, effect.id as StatusEffectId);
-    });
-
-    // 이번 턴 특수 효과 적용
-    this.setTurn('ability_immunity', true, context.currentTurn);
-    this.setTurn('defense_penetration', true, context.currentTurn);
-
-    return {
-      success: true,
-      message: `${player.name}이(가) 양자화를 발동하여 모든 부정적 상태이상을 제거합니다!`,
-      damage: 0,
-      heal: 0,
-      death: false,
-      target: player.id
-    };
+    const removedText = removed.length > 0 ? ` (제거: ${removed.join(', ')})` : '';
+    return `${this.name}: 이번 턴 다른 능력의 영향을 받지 않으며, 공격이 방어 / 회피 / 피해 감소를 무시합니다.${removedText}`;
   }
-
-  // 다른 능력의 영향을 받지 않음
-  async onBeforeStatusEffectApplied(event: TypedModifiableEvent<StatusEffectEvent>): Promise<void> {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    if (this.getTurn('ability_immunity', currentTurn) && event.data.targetId === this.ownerId) {
-      event.cancelled = true;
-      console.log(`[양자화] ${this.ownerId}는 능력 면역으로 상태이상을 무시합니다.`);
-    }
-  }
-
-  // 공격 시 방어/회피 무시
-  async onBeforeAttack(event: TypedModifiableEvent<AttackEvent>): Promise<void> {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    if (this.getTurn('defense_penetration', currentTurn) && event.data.attacker === this.ownerId) {
-      event.data.ignoreDefense = true;
-      event.data.ignoreEvade = true;
-      event.data.ignoreDamageReduction = true;
-      console.log(`[양자화] ${this.ownerId}의 공격이 모든 방어 효과를 무시합니다.`);
-    }
-  }
-
-  // 🆕 봉인 상태에서도 사용 가능
-  protected canUseAbility(context: AbilityContext): boolean {
-    // 기본 체크는 무시하고 활성 상태와 사용 횟수만 체크
-    return this.isActive && this.maxUses > 0;
-  }
-} 
+}

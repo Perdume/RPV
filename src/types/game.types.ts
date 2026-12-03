@@ -135,6 +135,7 @@ export interface TurnResult {
   players: Player[];
   isDeathZone: boolean;
   earlyProtectionCandidates?: number[]; // 초반 보호 선택지를 얻은 플레이어 번호
+  publicLog?: string[]; // 전체 로그 (<id> => <id>, <id> Def, <id> Evade, 강조·Failed! 반영)
 }
 
 export interface ModifiableEvent<T = unknown> {
@@ -441,7 +442,9 @@ export type AbilityId =
   | 'annihilation' | 'playingDead' | 'judge';
 
 // 🆕 상태이상 ID 타입
-export type StatusEffectId = 
-  | 'crack' | 'doom_sign' | 'will_loss' | 'damage_reduction' 
-  | 'damage_increase' | 'dealt_damage_increase' | 'taken_damage_reduction' | 'ability_seal' | 'action_seal' | 'ghost'
+export type StatusEffectId =
+  | 'crack' | 'doom_sign' | 'will_loss' | 'damage_reduction'
+  | 'damage_increase' | 'dealt_damage_increase' | 'taken_damage_reduction'
+  | 'ability_seal' | 'attack_seal' | 'defend_seal' | 'evade_seal'
+  | 'emphasis' | 'pass_coin' | 'ghost'
   | 'emphasized' | 'pass_coin'; 

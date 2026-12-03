@@ -1,63 +1,41 @@
-import { BaseAbility } from './BaseAbility';
-import { AbilityContext } from '../types/game.types';
+import { BaseAbility, ActivationResult } from './BaseAbility';
+import { Player } from '../types/game.types';
+import { TurnContext, AbilityUse, PRIORITY } from '../engine/TurnContext';
 
+// 타겟 조작 (디버프형) 1/1회
+// 사용 조건: 없음
+// 효과: 자신을 제외한 모든 플레이어의 공격 타겟을 전체 로그 기준 ±1로 조정합니다.
+// 추가 입력으로 방향("+" 또는 "-")을 정할 수 있으며, 없으면 플레이어마다 무작위로 정합니다.
 export class TargetManipulation extends BaseAbility {
   constructor() {
-    super(
-      'targetManipulation',
-      '타겟 조작',
-      '자신을 제외한 모든 플레이어의 공격 타겟을 전체 로그 기준 ±1로 조정합니다.',
-      0, // maxCooldown
-      1  // maxUses
-    );
+    super('targetManipulation', '타겟 조작', '자신을 제외한 모든 플레이어의 공격 타겟을 ±1로 조정합니다. 추가 입력: "+" / "-"', 0, 1);
+    this.priority = PRIORITY.SHIFT_TARGET;
   }
 
-  async execute(context: AbilityContext): Promise<{ success: boolean; message: string }> {
-    try {
-      const { players } = context;
-      const owner = this.getOwnerPlayer();
-      
-      if (!owner) {
-        return { success: false, message: '소유자를 찾을 수 없습니다.' };
-      }
+  async activate(ctx: TurnContext, use: AbilityUse): Promise<ActivationResult> {
+    const user = use.user;
+    const fixedDirection = use.input.includes('-') || use.input.includes('−') ? -1 : use.input.includes('+') ? 1 : 0;
+    const changes: string[] = [];
 
-      // 모든 플레이어의 공격 타겟을 ±1로 조정
-      for (const player of players) {
-        if (player.id === owner.id) continue; // 자신 제외
-        
-        if (player.targetId !== undefined) {
-          const currentTarget = player.targetId;
-          const adjustment = Math.random() < 0.5 ? -1 : 1; // ±1 랜덤 조정
-          const newTarget = currentTarget + adjustment;
-          
-          // 유효한 타겟 범위로 조정
-          const validTargets = players.filter(p => p.id !== player.id).map(p => p.id);
-          if (validTargets.length > 0) {
-            const targetIndex = validTargets.indexOf(newTarget);
-            if (targetIndex >= 0) {
-              player.targetId = newTarget;
-            } else {
-              // 범위를 벗어나면 가장 가까운 유효한 타겟으로 조정
-              const closestTarget = validTargets.reduce((prev, curr) => 
-                Math.abs(curr - newTarget) < Math.abs(prev - newTarget) ? curr : prev
-              );
-              player.targetId = closestTarget;
-            }
-          }
-        }
+    for (const attacker of ctx.alive()) {
+      if (attacker === user || ctx.actionOf(attacker) !== 'ATTACK') continue;
+      const direction = fixedDirection || (ctx.random() < 0.5 ? -1 : 1);
+      const oldTargets = ctx.intentOf(attacker).targets;
+      const newTargets = oldTargets.map(targetId => this.shift(ctx, attacker, targetId, direction));
+      if (ctx.changeAttackTargets(user, attacker, newTargets, this.name)) {
+        changes.push(`${attacker.id}: ${oldTargets.join(',')} → ${newTargets.join(',')}`);
       }
-
-      this.maxUses--;
-      this.addLog(context, `[타겟 조작] ${owner.name}이 모든 플레이어의 공격 타겟을 조정했습니다.`);
-      
-      return { 
-        success: true, 
-        message: '모든 플레이어의 공격 타겟을 조정했습니다.' 
-      };
-      
-    } catch (error) {
-      console.error('[타겟 조작] 실행 오류:', error);
-      return { success: false, message: '타겟 조작 실행 중 오류가 발생했습니다.' };
     }
+    return `${this.name}: 공격 타겟을 조정합니다. ${changes.length > 0 ? `(${changes.join(' / ')})` : '(대상 없음)'}`;
   }
-} 
+
+  // 생존한 번호 중 방향으로 다음 번호 (자신은 건너뜀, 끝에서는 반대편으로)
+  private shift(ctx: TurnContext, attacker: Player, targetId: number, direction: number): number {
+    const numbers = ctx.alive().map(p => p.id).filter(id => id !== attacker.id).sort((a, b) => a - b);
+    if (numbers.length === 0) return targetId;
+    if (direction > 0) {
+      return numbers.find(id => id > targetId) ?? numbers[0];
+    }
+    return [...numbers].reverse().find(id => id < targetId) ?? numbers[numbers.length - 1];
+  }
+}

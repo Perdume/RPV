@@ -1,70 +1,53 @@
-import { BaseAbility } from './BaseAbility';
-import { AbilityContext, Player, ModifiableEvent, AttackEvent } from '../types/game.types';
+import { BaseAbility, ActivationResult } from './BaseAbility';
+import { Player } from '../types/game.types';
+import { TurnContext, AbilityUse, PRIORITY } from '../engine/TurnContext';
 
+const MAX_DAMAGE_BONUS = 5;
+
+// 끝의 파멸 (공격형) 3/3회
+// 사용 조건: 공격 행동
+// 패시브: 자신이 공격을 행동하지 않을 때마다 파멸의 징조를 1 얻습니다. 공격을 행동하면 턴 종료시 초기화됩니다.
+// 효과: 이번 턴 파멸의 징조를 전부 소모하고 이하의 효과를 전부 적용합니다.
+// - 이번 턴 강조됩니다.
+// - 소모한 파멸의 징조만큼 공격 타겟을 추가로 지정할 수 있습니다. (중복 지정 불가능)
+// - 소모한 파멸의 징조만큼 가하는 피해가 증가합니다. (최대 5)
+// - 소모한 파멸의 징조/2만큼 체력을 회복합니다. (소숫점 올림)
 export class EndOfDestruction extends BaseAbility {
-  private doomSignStacks: number = 0;
-
   constructor() {
-    super('endOfDestruction', '끝의 파멸', '파멸의 징조를 소모하여 강력한 효과를 발동합니다.', 0, 3);
+    super('endOfDestruction', '끝의 파멸', '파멸의 징조를 전부 소모해 추가 타겟, 가하는 피해 증가, 회복을 얻습니다.', 0, 3);
+    this.priority = PRIORITY.NORMAL;
   }
 
-  async execute(context: AbilityContext, parameters: Record<string, any> = {}): Promise<{ success: boolean; message: string; damage?: number; heal?: number; death?: boolean; target?: number }> {
-    // 파멸의 징조 스택 수 확인
-    const doomSignEffect = this.getStatusEffect(this.ownerId!, 'doom_sign');
-    this.doomSignStacks = doomSignEffect ? doomSignEffect.stacks : 0;
-
-    if (this.doomSignStacks === 0) {
-      return { success: false, message: '파멸의 징조가 없습니다.' };
-    }
-
-    // 파멸의 징조 소모
-    this.removeStatusEffect(this.ownerId!, 'doom_sign');
-
-    // 이번 턴 효과 적용
-    this.setTurn('additional_targets', this.doomSignStacks, context.currentTurn);
-    this.setTurn('damage_boost', Math.min(this.doomSignStacks, 5), context.currentTurn);
-    this.setTurn('heal_amount', Math.ceil(this.doomSignStacks / 2), context.currentTurn);
-
-    return {
-      success: true,
-      message: `${context.player.name}이(가) 파멸의 징조 ${this.doomSignStacks}개를 소모하여 끝의 파멸을 발동합니다!`,
-      target: context.player.id
-    };
+  checkRequirement(ctx: TurnContext, use: AbilityUse): string | null {
+    return this.requireAction(ctx, use, 'ATTACK');
   }
 
-  // 패시브: 공격 행동을 하지 않을 때마다 파멸의 징조 1 얻기
-  async onTurnEnd(event: ModifiableEvent): Promise<void> {
-    const player = this.getOwnerPlayer();
-    if (player && player.actionType !== 'ATTACK') {
-      this.applyStatusEffect(this.ownerId!, 'doom_sign', 1, 1);
-      console.log(`[끝의 파멸] ${player.name} 공격하지 않아 파멸의 징조 1 획득`);
-    }
+  async activate(ctx: TurnContext, use: AbilityUse): Promise<ActivationResult> {
+    const user = use.user;
+    const doom = ctx.statusEffects.getStacks(user.id, 'doom_sign');
+    ctx.statusEffects.removeStatusEffect(user.id, 'doom_sign');
+    ctx.emphasize(user);
+
+    // 추가 타겟: 지정한 번호 중 기존 타겟과 겹치지 않는 생존자, 소모한 징조 수만큼
+    const intent = ctx.intentOf(user);
+    const extraTargets = [...new Set(use.targets)]
+      .filter(id => id !== user.id && !intent.targets.includes(id) && ctx.isAlive(ctx.byId(id)))
+      .slice(0, doom);
+    intent.targets.push(...extraTargets);
+
+    const bonus = Math.min(doom, MAX_DAMAGE_BONUS);
+    if (bonus > 0) ctx.applyStatus(null, user, 'dealt_damage_increase', bonus);
+    ctx.heal(user, Math.ceil(doom / 2), this.name);
+
+    const extraText = extraTargets.length > 0 ? `, 추가 타겟 ${extraTargets.join(', ')}` : '';
+    return `${this.name}: 파멸의 징조 ${doom}을(를) 소모합니다. (가하는 피해 +${bonus}${extraText})`;
   }
 
-  // 패시브: 공격 행동시 파멸의 징조 초기화
-  async onBeforeAttack(event: ModifiableEvent): Promise<void> {
-    const data = event.data as AttackEvent;
-    if (data.attacker === this.ownerId) {
-      this.removeStatusEffect(this.ownerId!, 'doom_sign');
-      console.log(`[끝의 파멸] ${this.ownerId} 공격으로 파멸의 징조 초기화`);
+  onTurnFinish(ctx: TurnContext, owner: Player): void {
+    if (ctx.actionOf(owner) === 'ATTACK') {
+      ctx.statusEffects.removeStatusEffect(owner.id, 'doom_sign');
+    } else {
+      ctx.applyStatus(null, owner, 'doom_sign', 1);
     }
   }
-
-  // 추가 타겟 지정 가능
-  getAdditionalTargets(): number {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    return this.getTurn('additional_targets', currentTurn) || 0;
-  }
-
-  // 피해 증가량
-  getDamageBoost(): number {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    return this.getTurn('damage_boost', currentTurn) || 0;
-  }
-
-  // 회복량
-  getHealAmount(): number {
-    const currentTurn = this.getSession('current_turn') as number || 0;
-    return this.getTurn('heal_amount', currentTurn) || 0;
-  }
-} 
+}

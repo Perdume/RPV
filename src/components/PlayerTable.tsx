@@ -212,7 +212,7 @@ export const PlayerTable: React.FC<PlayerTableProps> = ({ players }) => {
             <Td>{player.evadeCount}</Td>
             <Td>
               <AbilityText $isZero={player.abilityUses === 0}>
-                {player.ability} ({player.abilityUses})
+                {player.ability} ({player.abilityUses < 0 ? '∞' : player.abilityUses})
               </AbilityText>
             </Td>
             <Td>
