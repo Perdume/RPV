@@ -12,7 +12,8 @@
     "electron:build": "npm run build && electron-builder",
     "start": "concurrently \"npm run dev\" \"npm run electron:dev\"",
     "electron": "electron .",
-    "electron-dev": "concurrently \"npm start\" \"wait-on http://localhost:3000 && electron .\""
+    "electron-dev": "concurrently \"npm start\" \"wait-on http://localhost:3000 && electron .\"",
+    "balance": "tsc -p tools/balance/tsconfig.json && node -r ./tools/balance/preload.cjs build/balance/tools/balance/run.js"
   },
   "keywords": [
     "game",

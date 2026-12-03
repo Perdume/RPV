@@ -545,13 +545,17 @@ describe('능력 (시즌 3 명세)', () => {
       expect(p(2).hp).toBe(6); // P3의 공격(1 → 2)
     });
 
-    it('억압된 자유: 방어 / 회피한 플레이어는 자신을 공격한 것으로 변경', async () => {
+    it('억압된 자유: 방어 / 회피한 n번은 n번 자신을 공격한 것으로 변경', async () => {
       setup();
       give(1, 'suppressedFreedom');
-      const result = await turn([ability(1), defend(2), evade(3)]);
-      expect(p(1).hp).toBe(5);
-      expect(p(2).defenseGauge).toBe(3);
-      expect(result.publicLog).toEqual(expect.arrayContaining(['2 => 1', '3 => 1']));
+      const result = await turn([ability(1), defend(2), evade(3), attack(4, 5)]);
+      expect(p(1).hp).toBe(7);
+      expect(p(2).hp).toBe(6);
+      expect(p(2).defenseGauge).toBe(3); // 방어하지 않은 것이 됨
+      expect(p(3).hp).toBe(6);
+      expect(p(3).evadeCount).toBe(0);
+      expect(p(5).hp).toBe(6); // 공격한 플레이어는 영향 없음
+      expect(result.publicLog).toEqual(expect.arrayContaining(['2 => 2', '3 => 3']));
     });
 
     it('억압된 자유 패시브: 누적 3턴 행동하지 않으면 사용 횟수 1 획득', async () => {
