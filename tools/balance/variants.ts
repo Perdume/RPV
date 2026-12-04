@@ -252,6 +252,38 @@ VARIANTS.log_blocked_reveal = {
   }
 };
 
+// 가려진 공격 줄("? => b")을 대상 번호순으로 맨 뒤에 모음 (줄 위치로 공격자가 드러나지 않게)
+function moveHiddenToEnd(lines: string[]): string[] {
+  const hidden = lines.filter(l => l.startsWith('? => ')).sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
+  return [...lines.filter(l => !l.startsWith('? => ')), ...hidden];
+}
+const GUARD_LINE = /^"?\d+"? (Def|Evade)$/;
+
+VARIANTS.log_blocked_sorted = {
+  description: '로그: log_blocked_reveal + 가려진 공격 줄을 끝으로 모아 위치로 공격자 추정 불가',
+  apply: () => {
+    simOptions.privateAttackNotice = false;
+    patchPublicLog((ctx, lines) => moveHiddenToEnd(hideAttackers(lines, (a, b) =>
+      ctx.attacks.some(x => x.attacker.id === a && x.target.id === b && (x.outcome === 'defended' || x.outcome === 'evaded')))));
+  }
+};
+VARIANTS.log_blocked_noguard = {
+  description: '로그: log_blocked_sorted + 방어 / 회피 줄 비공개 (소거법으로 공격자 추정 불가)',
+  apply: () => {
+    simOptions.privateAttackNotice = false;
+    patchPublicLog((ctx, lines) => moveHiddenToEnd(hideAttackers(lines, (a, b) =>
+      ctx.attacks.some(x => x.attacker.id === a && x.target.id === b && (x.outcome === 'defended' || x.outcome === 'evaded')))
+      .filter(l => !GUARD_LINE.test(l))));
+  }
+};
+VARIANTS.log_anonymous = {
+  description: '로그: 모든 공격자 비공개 + 방어 / 회피 줄 비공개 (대상만 공개)',
+  apply: () => {
+    simOptions.privateAttackNotice = false;
+    patchPublicLog((ctx, lines) => moveHiddenToEnd(hideAttackers(lines)).filter(l => !GUARD_LINE.test(l)));
+  }
+};
+
 // ===== 데스존 규칙 변형 =====
 function patchDeathZone(isZoneTurn: (turn: number) => boolean, extra?: (self: any, turn: number, player: Player) => number): void {
   (TurnProcessor.prototype as any).applyDeathZone = function (this: any, turnNumber: number, logs: string[]) {

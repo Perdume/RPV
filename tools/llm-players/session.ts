@@ -121,8 +121,18 @@ function status(state: State) {
 
 function rulesText(cfg: Config): string {
   const notes: string[] = [];
-  if (cfg.variants.includes('log_blocked_reveal')) {
+  const v = cfg.variants;
+  if (v.includes('log_blocked_reveal') || v.includes('log_blocked_sorted') || v.includes('log_blocked_noguard')) {
     notes.push('- 이번 게임의 전체 로그 규칙 변경: 공격이 맞으면 공격자는 "? => 대상"으로 가려진다. 방어나 회피로 막힌 공격만 "공격자 => 대상"으로 공개된다.');
+  }
+  if (v.includes('log_blocked_sorted') || v.includes('log_blocked_noguard') || v.includes('log_anonymous')) {
+    notes.push('- 가려진 공격 줄("? => 대상")은 로그 맨 끝에 대상 번호순으로 모아서 보여 준다.');
+  }
+  if (v.includes('log_blocked_noguard') || v.includes('log_anonymous')) {
+    notes.push('- 방어와 회피는 전체 로그에 나오지 않는다 ("N Def", "N Evade" 줄 없음).');
+  }
+  if (v.includes('log_anonymous')) {
+    notes.push('- 이번 게임의 전체 로그 규칙 변경: 모든 공격의 공격자가 가려진다 ("? => 대상"). 막힌 공격도 마찬가지다.');
   }
   return buildRulesPrompt() + (notes.length ? `\n\n# 이번 게임 규칙 변경\n${notes.join('\n')}` : '');
 }
@@ -270,7 +280,24 @@ async function main() {
   if (command === 'rules') {
     const seat = state.game.seats[Number(arg('seat')) - 1];
     if (!seat) throw new Error('자리 없음');
-    return out(`${rulesText(cfg)}\n\n${identityText(seat)}`);
+    const waitCmd = `cd ${process.cwd()} && ${CLI} wait --dir ${arg('dir')} --game ${cfg.game} --seat ${seat.index + 1}`;
+    const howTo = `# 진행 방법 (에이전트 플레이어용)
+게임이 끝날 때까지 이 순서를 반복하라:
+1. 차례를 기다리며 화면을 받는다:
+   ${waitCmd}
+   - "WAITING"이 나오면 같은 wait 명령을 바로 다시 실행한다.
+   - "GAME_OVER" 또는 "ELIMINATED"가 나오면 반복을 끝낸다.
+   - 그 외에는 너의 턴 화면이다. 맨 아래 [지금 할 일]이 chat(공개 채팅), act(행동 제출), early(초반 보호 선택) 중 무엇인지 보여 준다.
+2. 상황을 판단해 결정하고, 화면 맨 아래 "제출 명령"으로 JSON을 제출한다 ({ ... } 자리에 JSON). 오류가 나오면 메시지대로 고쳐 다시 제출한다.
+3. 1로 돌아간다. 채팅 단계 다음에는 바로 같은 턴의 행동 단계가 온다.
+
+공정성 규칙 (반드시 지킬 것):
+- rules, wait, submit 명령만 실행한다. ${arg('dir')} 안의 파일(다른 플레이어의 결정이 들어 있음), 게임 엔진 소스, 다른 어떤 파일도 읽거나 검색하지 않는다. 웹 검색도 하지 않는다.
+- 판단은 화면에 보이는 정보, 지난 턴들에서 네가 본 것, 너의 메모만으로 한다.
+- 매 결정은 성향과 승리를 생각해 스스로 내린다. 오래 고민하지 마라. 다른 플레이어들이 너의 제출을 기다린다.
+
+게임이 끝나면 결과를 한 줄로만 답하라 (예: "게임 ${cfg.game} 자리 ${seat.index + 1}: 12턴 탈락" 또는 "... 우승").`;
+    return out(`${rulesText(cfg)}\n\n${identityText(seat)}\n\n${howTo}`);
   }
 
   // 내 차례가 올 때까지 기다렸다가 화면을 보여 줌 (최대 --timeout초, 기본 100초)
@@ -295,7 +322,7 @@ async function main() {
       if (Date.now() - phaseStartedAt(dir) > stallMs) fillMissing(dir, current);
       if (Date.now() > deadline) return out(`WAITING 아직 다른 플레이어를 기다리는 중이다 (Turn ${current.game.turn} / ${current.phase}). 같은 wait 명령을 다시 실행하라.`);
       current.game.dispose();
-      await new Promise(resolve => setTimeout(resolve, 1500));
+      await new Promise(resolve => setTimeout(resolve, 3000));
       current = await replay(dir);
     }
   }
