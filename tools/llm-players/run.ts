@@ -50,7 +50,7 @@ function abilityUsesText(player: Player): string {
   return player.abilityUses < 0 ? '무제한' : `${player.abilityUses}/${player.maxAbilityUses}회`;
 }
 
-async function playLlmGame(gameIndex: number, playerCount: number, modelMode: string, maxTurns: number, client: LlmClient, rules: string) {
+async function playLlmGame(gameIndex: number, playerCount: number, modelMode: string, maxTurns: number, client: LlmClient, rules: string, onTurn?: (partial: unknown) => void) {
   const rng = mulberry32(5000 + gameIndex);
   const eventSystem = new EventSystem();
   const statuses = StatusEffectManager.initializeWithEventSystem(eventSystem);
@@ -89,7 +89,7 @@ async function playLlmGame(gameIndex: number, playerCount: number, modelMode: st
   let turn = 0;
   while (turn < maxTurns) {
     const alive = players.filter(p => p.status !== PlayerStatus.DEAD);
-    if (alive.length <= 1) break;
+    if (alive.length <= 1 || client.exhausted) break;
     turn++;
 
     const view = (s: Seat): string => {
@@ -138,7 +138,7 @@ async function playLlmGame(gameIndex: number, playerCount: number, modelMode: st
     // 1. 공개 채팅 (동시에)
     const said = await Promise.all(talking.map(s =>
       client.callTool<{ message: string }>(MODELS[s.model], rules, identity(s),
-        `${view(s)}\n\n지금은 행동 제출 전 공개 채팅 시간이다. 할 말을 say 도구로 하라.`, 'say', 300)));
+        `${view(s)}\n\n지금은 행동 제출 전 공개 채팅 시간이다. 할 말을 say 도구로 하라.`, 'say', 1500)));
     const turnChat: TurnRecord['chat'] = [];
     talking.forEach((s, i) => {
       const message = said[i]?.message?.trim().slice(0, 200);
@@ -151,7 +151,7 @@ async function playLlmGame(gameIndex: number, playerCount: number, modelMode: st
     // 2. 행동 제출 (동시에, 이번 턴 채팅을 본 뒤)
     const decisions = await Promise.all(acting.map(s =>
       client.callTool<ActDecision>(MODELS[s.model], rules, identity(s),
-        `${view(s)}\n\n이제 act 도구로 이번 턴 행동을 제출하라.`, 'act', 700)));
+        `${view(s)}\n\n이제 act 도구로 이번 턴 행동을 제출하라.`, 'act', 4000)));
 
     const actions: PlayerAction[] = [];
     const turnDecisions: TurnRecord['decisions'] = [];
@@ -203,7 +203,7 @@ async function playLlmGame(gameIndex: number, playerCount: number, modelMode: st
     for (const id of result.earlyProtectionCandidates ?? []) {
       const s = seats.find(seat => seat.player.id === id)!;
       const d = await client.callTool<EarlyProtectionDecision>(MODELS[s.model], rules, identity(s),
-        `${view(s)}\n\n초반 보호 조건을 만족했다. early_protection 도구로 선택지를 골라라.`, 'early_protection', 300);
+        `${view(s)}\n\n초반 보호 조건을 만족했다. early_protection 도구로 선택지를 골라라.`, 'early_protection', 1500);
       s.earlyProtection = d ?? { choice: 'heal', reason: '응답 없음' };
       if (d?.choice === 'replace' && d.ability) {
         processor.applyEarlyProtection(id, { type: 'replace', abilityId: d.ability });
@@ -216,7 +216,8 @@ async function playLlmGame(gameIndex: number, playerCount: number, modelMode: st
     }
 
     turns.push({ turn, chat: turnChat, decisions: turnDecisions, publicLog: result.publicLog ?? [], gmLog: result.logs.map(l => toNumbers(l, seats)) });
-    process.stdout.write(`  game ${gameIndex} turn ${turn}: alive ${players.filter(p => p.status !== PlayerStatus.DEAD).length}\n`);
+    process.stdout.write(`  game ${gameIndex} turn ${turn}: alive ${players.filter(p => p.status !== PlayerStatus.DEAD).length}, spent $${client.spent.toFixed(2)}\n`);
+    onTurn?.({ game: gameIndex, turns: turn, partial: true, record: turns });
   }
 
   // 순위 (늦게 탈락할수록 높음)
@@ -239,6 +240,7 @@ async function playLlmGame(gameIndex: number, playerCount: number, modelMode: st
     game: gameIndex,
     turns: turn,
     timedOut: turn >= maxTurns && survivors.length > 1,
+    aborted: client.exhausted,
     winner: survivors.length === 1 ? survivors[0].nickname : null,
     players: seats.map(s => ({
       nickname: s.nickname, startNumber: seats.indexOf(s) + 1, finalNumber: s.player.id, model: s.model,
@@ -306,19 +308,22 @@ async function main() {
 
   const semaphore = new Semaphore(Number(arg('concurrency', '12')));
   const client = dry ? new DryClient(semaphore) : new LlmClient(semaphore);
+  client.budget = Number(arg('budget', '5'));
   const rules = buildRulesPrompt();
   const queue = Array.from({ length: games }, (_, i) => startIndex + i);
   const worker = async () => {
-    for (let g = queue.shift(); g !== undefined; g = queue.shift()) {
-      const game = await playLlmGame(g, playerCount, modelMode, maxTurns, client, rules);
+    for (let g = queue.shift(); g !== undefined && !client.exhausted; g = queue.shift()) {
+      const game = await playLlmGame(g, playerCount, modelMode, maxTurns, client, rules,
+        partial => writeFileSync(join(outDir, `game-${g}.partial.json`), JSON.stringify(partial)));
+      if (game.aborted) process.stdout.write(`game ${g} aborted: budget reached ($${client.spent.toFixed(2)})\n`);
       writeFileSync(join(outDir, `game-${g}.json`), JSON.stringify(game, null, 2));
       writeFileSync(join(outDir, `game-${g}.md`), markdown(game));
-      process.stdout.write(`game ${g} done: ${game.turns} turns, winner ${game.winner ?? '-'}\n`);
+      process.stdout.write(`game ${g} done: ${game.turns} turns, winner ${game.winner ?? '-'}, spent $${client.spent.toFixed(2)}\n`);
     }
   };
   await Promise.all(Array.from({ length: parallelGames }, worker));
   writeFileSync(join(outDir, `usage-${startIndex}.json`), JSON.stringify(Object.fromEntries(client.usage), null, 2));
-  process.stdout.write(`usage: ${JSON.stringify(Object.fromEntries(client.usage))}\n`);
+  process.stdout.write(`usage: ${JSON.stringify(Object.fromEntries(client.usage))}\nspent: $${client.spent.toFixed(2)}\n`);
 }
 
 (globalThis as any).window = (globalThis as any).window ?? {};

@@ -7,6 +7,12 @@ export const MODELS = {
 } as const;
 export type ModelKey = keyof typeof MODELS;
 
+// 100만 토큰당 USD (platform.claude.com/docs/en/about-claude/pricing, Haiku는 프롬프트 10만 토큰 이하 기준)
+const PRICES: Record<string, { input: number; output: number; cacheWrite: number; cacheRead: number }> = {
+  [MODELS.sonnet]: { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.1 },
+  [MODELS.haiku]: { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 }
+};
+
 export interface ActDecision {
   action: 'ATTACK' | 'DEFEND' | 'EVADE' | 'PASS';
   target?: number;
@@ -30,6 +36,7 @@ export interface Usage {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  usd: number;
 }
 
 const TOOLS: Anthropic.Tool[] = [
@@ -94,11 +101,17 @@ export class Semaphore {
 export class LlmClient {
   private client = new Anthropic({ maxRetries: 6 });
   readonly usage = new Map<string, Usage>();
+  spent = 0;            // 누적 비용 (USD)
+  budget = Infinity;    // 이 금액에 닿으면 새 호출을 하지 않음
 
   constructor(private readonly semaphore: Semaphore) {}
 
+  get exhausted(): boolean {
+    return this.spent >= this.budget;
+  }
+
   private record(model: string, response: Anthropic.Message | null): void {
-    const u = this.usage.get(model) ?? { calls: 0, failures: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const u = this.usage.get(model) ?? { calls: 0, failures: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0 };
     u.calls++;
     if (!response) u.failures++;
     else {
@@ -106,6 +119,14 @@ export class LlmClient {
       u.output += response.usage.output_tokens;
       u.cacheRead += response.usage.cache_read_input_tokens ?? 0;
       u.cacheWrite += response.usage.cache_creation_input_tokens ?? 0;
+      const price = PRICES[model];
+      if (price) {
+        const cost = (response.usage.input_tokens * price.input + response.usage.output_tokens * price.output
+          + (response.usage.cache_creation_input_tokens ?? 0) * price.cacheWrite
+          + (response.usage.cache_read_input_tokens ?? 0) * price.cacheRead) / 1_000_000;
+        u.usd += cost;
+        this.spent += cost;
+      }
     }
     this.usage.set(model, u);
   }
@@ -113,21 +134,28 @@ export class LlmClient {
   // 지정한 도구를 반드시 호출하게 해서 입력만 돌려받음. 실패하면 null.
   async callTool<T>(model: string, rules: string, identity: string, content: string, tool: 'say' | 'act' | 'early_protection', maxTokens = 600): Promise<T | null> {
     return this.semaphore.run(async () => {
+      if (this.exhausted) return null;
       try {
-        const response = await this.client.messages.create({
-          model,
-          max_tokens: maxTokens,
-          system: [
-            { type: 'text', text: rules, cache_control: { type: 'ephemeral' } },
-            { type: 'text', text: identity }
-          ],
-          tools: TOOLS,
-          tool_choice: { type: 'tool', name: tool },
-          messages: [{ role: 'user', content }]
-        });
-        this.record(model, response);
-        const block = response.content.find((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use' && b.name === tool);
-        return (block?.input as T) ?? null;
+        // 일부 모델은 도구 강제 지정(tool_choice: tool)을 지원하지 않아 auto로 요청하고, 안 부르면 한 번 더 요청
+        let prompt = `${content}\n\n반드시 ${tool} 도구를 호출해서 답하라.`;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const response = await this.client.messages.create({
+            model,
+            max_tokens: maxTokens,
+            system: [
+              { type: 'text', text: rules, cache_control: { type: 'ephemeral' } },
+              { type: 'text', text: identity }
+            ],
+            tools: TOOLS,
+            tool_choice: { type: 'auto' },
+            messages: [{ role: 'user', content: prompt }]
+          });
+          this.record(model, response);
+          const block = response.content.find((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use' && b.name === tool);
+          if (block) return block.input as T;
+          prompt = `${content}\n\n텍스트로 답하지 말고 ${tool} 도구만 호출하라.`;
+        }
+        return null;
       } catch (error) {
         this.record(model, null);
         process.stderr.write(`[api] ${model} ${tool} 실패: ${(error as Error).message}\n`);

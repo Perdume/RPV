@@ -34,7 +34,7 @@ export function buildRulesPrompt(): string {
 export function buildIdentityPrompt(nickname: string, number: number, abilityName: string): string {
   return `너의 닉네임은 "${nickname}"이고, 비밀 번호는 ${number}번, 능력은 "${abilityName}"이다.
 다른 플레이어의 번호와 능력은 모른다. 매 턴 전체 로그, 공개 채팅, 자기 상태만 볼 수 있다.
-승리를 위해 최선의 판단을 하라. 답은 반드시 주어진 도구로 한다.`;
+승리를 위해 최선의 판단을 하라. 답은 반드시 주어진 도구로 하고, 도구 호출 앞에 설명문을 쓰지 마라. reason은 한 문장, memo는 꼭 필요한 것만 짧게.`;
 }
 
 export interface TurnView {
@@ -89,13 +89,15 @@ export function renderTurn(view: TurnView): string {
   lines.push('');
   lines.push('[전체 로그 기록]');
   if (view.publicLogs.length === 0) lines.push('(아직 없음)');
-  for (const log of view.publicLogs) {
+  const shown = view.publicLogs.slice(-10);
+  if (shown.length < view.publicLogs.length) lines.push(`(Turn ${shown[0].turn} 이전 기록은 생략 — 필요한 것은 메모에 남겨라)`);
+  for (const log of shown) {
     lines.push(`Turn ${log.turn}: ${log.lines.length > 0 ? log.lines.join(' / ') : '(기록 없음)'}`);
   }
 
   lines.push('');
   lines.push('[공개 채팅]');
-  const recentChat = view.chat.filter(c => c.turn >= view.turn - 4);
+  const recentChat = view.chat.filter(c => c.turn >= view.turn - 3);
   if (recentChat.length === 0) lines.push('(없음)');
   for (const c of recentChat) lines.push(`Turn ${c.turn} ${c.nickname}: ${c.message}`);
 
