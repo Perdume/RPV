@@ -15,6 +15,7 @@
     "electron-dev": "concurrently \"npm start\" \"wait-on http://localhost:3000 && electron .\"",
     "balance": "tsc -p tools/balance/tsconfig.json && node -r ./tools/balance/preload.cjs build/balance/tools/balance/run.js",
     "llm-sim": "tsc -p tools/llm-players/tsconfig.json && node -r ./tools/balance/preload.cjs build/llm/tools/llm-players/run.js",
+    "llm-session": "tsc -p tools/llm-players/tsconfig.json && node -r ./tools/llm-players/session-preload.cjs build/llm/tools/llm-players/session.js",
     "balance:rules": "tsc -p tools/balance/tsconfig.json && node -r ./tools/balance/preload.cjs build/balance/tools/balance/rules.js"
   },
   "keywords": [
