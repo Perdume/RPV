@@ -3,8 +3,13 @@
     "target": "ES2020",
     "module": "CommonJS",
     "moduleResolution": "node",
-    "lib": ["ES2022", "DOM"],
-    "types": ["node"],
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "types": [
+      "node"
+    ],
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
@@ -12,5 +17,10 @@
     "rootDir": "../..",
     "outDir": "../../build/balance"
   },
-  "files": ["run.ts", "../../src/types/global.d.ts", "../../src/types/electron.d.ts"]
+  "files": [
+    "run.ts",
+    "rules.ts",
+    "../../src/types/global.d.ts",
+    "../../src/types/electron.d.ts"
+  ]
 }

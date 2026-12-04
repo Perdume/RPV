@@ -27,14 +27,39 @@ export interface Profile {
   evade: number;
   pass: number;
   revenge: number;   // 지난 턴 자신을 공격한 플레이어를 노릴 확률
+  police: number;    // 지난 턴 전체 로그에 공격자로 찍힌 플레이어를 노릴 확률 (공동 견제)
   abilityRate: number; // 능력 사용 성향 배수
 }
 
 export const PROFILES: Record<string, Profile> = {
-  normal: { name: 'normal', attack: 0.55, defend: 0.15, evade: 0.15, pass: 0.15, revenge: 0.5, abilityRate: 1 },
-  aggressive: { name: 'aggressive', attack: 0.75, defend: 0.1, evade: 0.1, pass: 0.05, revenge: 0.6, abilityRate: 1.3 },
-  cautious: { name: 'cautious', attack: 0.4, defend: 0.25, evade: 0.2, pass: 0.15, revenge: 0.4, abilityRate: 0.7 }
+  normal: { name: 'normal', attack: 0.55, defend: 0.15, evade: 0.15, pass: 0.15, revenge: 0.5, police: 0, abilityRate: 1 },
+  aggressive: { name: 'aggressive', attack: 0.75, defend: 0.1, evade: 0.1, pass: 0.05, revenge: 0.6, police: 0, abilityRate: 1.3 },
+  cautious: { name: 'cautious', attack: 0.4, defend: 0.25, evade: 0.2, pass: 0.15, revenge: 0.4, police: 0, abilityRate: 0.7 },
+  // Claude 플레이어 관찰 기반: 관망형(Haiku: 미행동 45%, 공격 13%)과 공격형(Sonnet: 공격 40%)
+  turtle: { name: 'turtle', attack: 0.15, defend: 0.2, evade: 0.25, pass: 0.4, revenge: 0.8, police: 0.6, abilityRate: 0.7 },
+  hawk: { name: 'hawk', attack: 0.45, defend: 0.2, evade: 0.25, pass: 0.1, revenge: 0.7, police: 0.4, abilityRate: 1 }
 };
+
+// 시뮬레이션 규칙 옵션 (변형안이 바꿈)
+export const simOptions = {
+  privateAttackNotice: false, // 피격자가 자신을 공격한 번호를 비공개로 통보받음 (전체 로그와 별개)
+  policeScale: 1              // 공동 견제 확률 배수 (보정용)
+};
+
+// 전체 로그 해석: "a => b"(짝), "a => ?"(공격자만), "? => b"(대상만)
+export function parsePublicAttacks(lines: string[]): { pairs: Array<[number, number]>; attackers: Set<number> } {
+  const pairs: Array<[number, number]> = [];
+  const attackers = new Set<number>();
+  for (const line of lines) {
+    const match = line.match(/^"?(\d+|\?)"? => (\d+|\?)$/);
+    if (!match) continue;
+    const a = match[1] === '?' ? null : Number(match[1]);
+    const b = match[2] === '?' ? null : Number(match[2]);
+    if (a !== null) attackers.add(a);
+    if (a !== null && b !== null) pairs.push([a, b]);
+  }
+  return { pairs, attackers };
+}
 
 // 재현 가능한 난수
 export function mulberry32(seed: number): () => number {
@@ -67,6 +92,7 @@ export function createGameState(players: Player[]): GameState {
 }
 
 export interface PlayerRecord {
+  profile: string;          // 봇 성향
   ability: string;          // 처음 배정된 능력
   finalAbility: string;     // 초반 보호로 바뀐 경우 특수 능력
   rank: number;             // 0 = 가장 먼저 탈락, 1 = 우승 (동시 탈락은 평균)
@@ -80,6 +106,8 @@ export interface GameRecord {
   turns: number;
   winner: string | null;    // 능력 ID, 무승부(전원 탈락) 또는 턴 제한이면 null
   timedOut: boolean;
+  firstDeathTurn: number | null;
+  retaliation: { afterAttack: [number, number]; afterNoAttack: [number, number] }; // [다음 턴 피격 수, 표본 수]
   players: PlayerRecord[];
 }
 
@@ -91,6 +119,7 @@ export function setAbilityStyles(enabled: boolean): void {
 
 class Bot {
   lastAttackers: number[] = [];
+  publicAttackers: number[] = [];
   deadSince: number | null = null;
 
   constructor(private player: Player, private profile: Profile, private rng: () => number) {}
@@ -137,7 +166,10 @@ class Bot {
       }
     }
     const revenge = this.lastAttackers.map(id => others.find(o => o.id === id)).filter((p): p is Player => !!p);
-    let target = (revenge.length > 0 && this.chance(this.profile.revenge) ? this.pick(revenge) : this.pick(others))!;
+    const policeTargets = this.publicAttackers.map(id => others.find(o => o.id === id)).filter((p): p is Player => !!p);
+    let target = (revenge.length > 0 && this.chance(this.profile.revenge) ? this.pick(revenge)
+      : policeTargets.length > 0 && this.chance(this.profile.police * simOptions.policeScale) ? this.pick(policeTargets)
+      : this.pick(others))!;
 
     // 능력
     const rate = this.profile.abilityRate;
@@ -263,7 +295,7 @@ class Bot {
   }
 }
 
-export async function playGame(seed: number, playerCount: number, profile: Profile, pool: string[] = RANDOM_POOL): Promise<GameRecord> {
+export async function playGame(seed: number, playerCount: number, profile: Profile | Profile[], pool: string[] = RANDOM_POOL): Promise<GameRecord> {
   const rng = mulberry32(seed);
   const eventSystem = new EventSystem();
   const statuses = StatusEffectManager.initializeWithEventSystem(eventSystem);
@@ -289,11 +321,20 @@ export async function playGame(seed: number, playerCount: number, profile: Profi
       player.abilityId = 'none';
     }
     records.set(player, {
+      profile: '',
       ability: abilityId, finalAbility: abilityId, rank: 0, won: false, survivedTurns: 0, abilityUses: 0, earlyProtection: 'none'
     });
   });
 
-  const bots = new Map(players.map(player => [player, new Bot(player, profile, rng)]));
+  // 성향: 하나면 전원 같은 성향, 여러 개면 자리마다 무작위
+  const profileOf = () => (Array.isArray(profile) ? profile[Math.floor(rng() * profile.length)] : profile);
+  const bots = new Map(players.map(player => {
+    const p = profileOf();
+    records.get(player)!.profile = p.name;
+    return [player, new Bot(player, p, rng)] as const;
+  }));
+  const retaliation = { afterAttack: [0, 0] as [number, number], afterNoAttack: [0, 0] as [number, number] };
+  let prevAttackers: Set<Player> | null = null;
   const deathTurn = new Map<Player, number>();
   let turn = 0;
 
@@ -313,13 +354,34 @@ export async function playGame(seed: number, playerCount: number, profile: Profi
       if (!rejected) records.get(player)!.abilityUses++;
     }
 
-    // 지난 턴 자신을 공격한 플레이어 (전체 로그 기준)
-    for (const bot of bots.values()) bot.lastAttackers = [];
-    for (const line of result.publicLog ?? []) {
-      const match = line.match(/^"?(\d+)"? => (\d+)$/);
-      if (!match) continue;
-      const target = players.find(p => p.id === Number(match[2]));
-      if (target) bots.get(target)!.lastAttackers.push(Number(match[1]));
+    // 공격 후 피격 측정 (실제 공격 기준): 지난 턴 공격한 플레이어가 이번 턴 공격받았는지
+    const realAttacks = (result.attacks ?? []).filter(a => a.outcome !== 'cancelled');
+    const attackedNow = new Set(realAttacks.map(a => players.find(p => p.id === a.target)).filter((p): p is Player => !!p));
+    if (prevAttackers) {
+      for (const player of players) {
+        if (deathTurn.has(player)) continue;
+        const bucket = prevAttackers.has(player) ? retaliation.afterAttack : retaliation.afterNoAttack;
+        bucket[1]++;
+        if (attackedNow.has(player)) bucket[0]++;
+      }
+    }
+    prevAttackers = new Set(realAttacks.filter(a => !a.extra).map(a => players.find(p => p.id === a.attacker)).filter((p): p is Player => !!p));
+
+    // 지난 턴 공격 정보: 전체 로그(공개) + 변형안에 따라 비공개 피격 통보
+    const parsed = parsePublicAttacks(result.publicLog ?? []);
+    for (const bot of bots.values()) {
+      bot.lastAttackers = [];
+      bot.publicAttackers = [...parsed.attackers];
+    }
+    for (const [a, b] of parsed.pairs) {
+      const target = players.find(p => p.id === b);
+      if (target) bots.get(target)!.lastAttackers.push(a);
+    }
+    if (simOptions.privateAttackNotice) {
+      for (const a of realAttacks) {
+        const target = players.find(p => p.id === a.target);
+        if (target && !bots.get(target)!.lastAttackers.includes(a.attacker)) bots.get(target)!.lastAttackers.push(a.attacker);
+      }
     }
 
     // 초반 보호 선택: 절반은 회복, 절반은 특수형 능력으로 교체
@@ -375,6 +437,8 @@ export async function playGame(seed: number, playerCount: number, profile: Profi
     turns: turn,
     winner: survivors.length === 1 ? records.get(survivors[0])!.ability : null,
     timedOut,
+    firstDeathTurn: deathTurn.size > 0 ? Math.min(...deathTurn.values()) : null,
+    retaliation,
     players: [...records.values()]
   };
 }

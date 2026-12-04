@@ -136,6 +136,7 @@ export interface TurnResult {
   isDeathZone: boolean;
   earlyProtectionCandidates?: number[]; // 초반 보호 선택지를 얻은 플레이어 번호
   publicLog?: string[]; // 전체 로그 (<id> => <id>, <id> Def, <id> Evade, 강조·Failed! 반영)
+  attacks?: Array<{ attacker: number; target: number; outcome: 'hit' | 'defended' | 'evaded' | 'cancelled' | 'pending'; extra: boolean }>; // 실제 공격 (개인 통보용, 비공개)
 }
 
 export interface ModifiableEvent<T = unknown> {
