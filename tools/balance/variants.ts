@@ -146,6 +146,53 @@ VARIANTS.doom_cap2 = {
   }
 };
 
+// 무승부 처리: 후반 압박(20턴부터 매 턴 생존자 전원 체력 1 감소) + 최종 동시 탈락 시 오버킬 비교, 동점이면 서든데스
+VARIANTS.draw_resolve = {
+  description: '무승부 처리: 20턴부터 매 턴 전원 1 피해, 마지막 동시 탈락은 오버킬이 가장 적은 사람 생존, 동점이면 체력 1로 부활해 계속',
+  apply: () => {
+    const PRESSURE_START = 20;
+    const originalZone = (TurnProcessor.prototype as any).applyDeathZone;
+    (TurnProcessor.prototype as any).applyDeathZone = function (this: any, turnNumber: number, logs: string[]) {
+      originalZone.call(this, turnNumber, logs);
+      if (turnNumber < PRESSURE_START || this.gameState.suddenDeathUsed) return; // 서든데스 중에는 압박 없이 직접 승부
+      for (const player of this.gameState.players as Player[]) {
+        if (player.status === PlayerStatus.DEAD) continue;
+        player.hp -= 1;
+        logs.push(`[후반 압박] ${player.name}의 체력이 1 감소했습니다. (현재 체력: ${player.hp})`);
+      }
+    };
+    const originalElim = (TurnProcessor.prototype as any).resolveEliminations;
+    (TurnProcessor.prototype as any).resolveEliminations = async function (this: any, ctx: TurnContext) {
+      const players = this.gameState.players as Player[];
+      const before = new Map<Player, number>();
+      for (const p of players) if (p.status !== PlayerStatus.DEAD) before.set(p, p.hp);
+      await originalElim.call(this, ctx);
+      const anyAlive = players.some(p => p.status !== PlayerStatus.DEAD);
+      const justDied = [...before.keys()].filter(p => p.status === PlayerStatus.DEAD);
+      if (anyAlive || justDied.length < 2) return;
+      const best = Math.max(...justDied.map(p => before.get(p)!));
+      const revived = justDied.filter(p => before.get(p) === best);
+      // 서든데스는 게임당 한 번: 다시 동점이면 그대로 함께 탈락 (공동 1위로 기록)
+      if (revived.length > 1) {
+        if (this.gameState.suddenDeathUsed) {
+          ctx.log(`[동시 탈락 판정] 서든데스 후에도 동점이라 ${revived.map(p => p.name).join(', ')}이(가) 공동 1위로 끝납니다.`);
+          return;
+        }
+        this.gameState.suddenDeathUsed = true;
+      }
+      for (const p of revived) {
+        p.hp = 1;
+        p.status = PlayerStatus.ALIVE;
+        const i = ctx.eliminated.indexOf(p);
+        if (i >= 0) ctx.eliminated.splice(i, 1);
+      }
+      ctx.log(revived.length === 1
+        ? `[동시 탈락 판정] 피해를 가장 적게 넘긴 ${revived[0].name}이(가) 체력 1로 살아남았습니다.`
+        : `[서든데스] ${revived.map(p => p.name).join(', ')}이(가) 체력 1로 부활해 승부를 이어갑니다.`);
+    };
+  }
+};
+
 // 대조군: 능력 효과 없이 같은 행동 패턴만 (봇 정책의 영향 분리)
 VARIANTS.liveToDie_noop = {
   description: '살고자: 효과 없음 (대조군)',
