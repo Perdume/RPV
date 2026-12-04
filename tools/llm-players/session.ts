@@ -1,0 +1,314 @@
+// 세션 안 하위 에이전트가 플레이어를 맡는 대전 (API 키 불필요)
+//
+// 게임 상태는 저장하지 않는다. 매 명령마다 저장된 결정 파일로 1턴부터 다시 재현한다 (난수는 시드 고정).
+// 플레이어(하위 에이전트)는 자기 자리 번호로 view를 보고, submit으로 결정을 낸다.
+//
+//   node ... session.js init   --dir D --game 1 [--players 10] [--max-turns 30] [--variants log_blocked_reveal] [--model opus]
+//   node ... session.js view   --dir D --game 1 --seat 3
+//   node ... session.js submit --dir D --game 1 --seat 3 --turn 4 --phase act  < decision.json
+//   node ... session.js status --dir D --game 1 [--fill-missing]
+//   node ... session.js report --dir D --game 1
+//
+// 자리(seat)는 시작 번호(1부터)다. 번호 교체 능력으로 게임 안의 번호가 바뀌어도 자리는 그대로다.
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'fs';
+import { join } from 'path';
+import { mulberry32 } from '../balance/simulate';
+import { applyVariants, VARIANTS } from '../balance/variants';
+import { buildRulesPrompt } from './prompt';
+import { LlmGame, Seat, markdown } from './game';
+import type { ActDecision, EarlyProtectionDecision } from './agent';
+
+type Phase = 'chat' | 'act' | 'early' | 'done';
+
+interface Config {
+  game: number;
+  players: number;
+  maxTurns: number;
+  variants: string[];
+  model: string;
+  personas: string[];
+}
+
+// 봇 실험의 다섯 성향(normal / aggressive / cautious / turtle / hawk)에 맞춘 플레이 성향
+export const PERSONAS: Record<string, string> = {
+  균형형: '상황에 따라 공격과 수비를 고르게 섞는다. 이득이 분명할 때 공격하고, 위험이 크면 방어나 회피를 고른다.',
+  공격형: '적극적으로 공격해서 체력이 낮거나 위협적인 상대를 먼저 쓰러뜨리려 한다. 능력도 아끼지 않고 쓴다.',
+  신중형: '위험을 피하는 것을 우선한다. 방어와 회피를 자주 쓰고, 확실히 이득일 때만 공격한다.',
+  관망형: '먼저 나서지 않는다. 대부분의 턴은 미행동이나 수비로 지켜보고, 자신을 공격한 상대에게는 확실히 보복한다.',
+  견제형: '공격을 꽤 하는 편이지만, 앞서 나가는 상대나 공격적인 상대를 다른 플레이어와 함께 견제하는 데 집중한다.'
+};
+
+function arg(name: string, fallback?: string): string {
+  const index = process.argv.indexOf(`--${name}`);
+  if (index >= 0 && index + 1 < process.argv.length) return process.argv[index + 1];
+  if (fallback === undefined) throw new Error(`--${name}가 필요합니다`);
+  return fallback;
+}
+
+const gameDir = () => join(arg('dir'), `game-${arg('game')}`);
+const subFile = (dir: string, turn: number, phase: string, seat: number) => join(dir, 'decisions', `t${String(turn).padStart(2, '0')}-${phase}-s${String(seat).padStart(2, '0')}.json`);
+
+function loadConfig(dir: string): Config {
+  return JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+}
+
+// undefined = 아직 제출 안 함, null = 무응답
+function loadSub<T>(dir: string, turn: number, phase: string, seat: Seat): T | null | undefined {
+  const file = subFile(dir, turn, phase, seat.index + 1);
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
+}
+
+interface State {
+  game: LlmGame;
+  phase: Phase;
+  pending: Seat[];      // 이번 단계에 아직 제출하지 않은 자리
+  expected: Seat[];     // 이번 단계에 제출해야 하는 자리 전체
+}
+
+let variantsApplied = false;
+
+// 저장된 결정으로 1턴부터 재현해서, 지금 기다리는 단계까지 진행
+async function replay(dir: string): Promise<State> {
+  const cfg = loadConfig(dir);
+  Math.random = mulberry32(90_000 + cfg.game); // 엔진 일부가 Math.random을 쓰므로 재현을 위해 고정
+  if (cfg.variants.length > 0 && !variantsApplied) {
+    applyVariants(cfg.variants);
+    variantsApplied = true;
+  }
+  const game = new LlmGame({
+    gameIndex: cfg.game, playerCount: cfg.players, maxTurns: cfg.maxTurns,
+    models: Array(cfg.players).fill(cfg.model), personas: cfg.personas
+  });
+
+  for (;;) {
+    if (!game.startTurn()) return { game, phase: 'done', pending: [], expected: [] };
+    const turn = game.turn;
+    const acting = game.acting();
+    const talking = game.talking();
+
+    const said = talking.map(s => loadSub<{ message: string }>(dir, turn, 'chat', s));
+    const chatMissing = talking.filter((_, i) => said[i] === undefined);
+    if (chatMissing.length > 0) return { game, phase: 'chat', pending: chatMissing, expected: talking };
+    talking.forEach((s, i) => game.say(s, said[i]?.message));
+
+    const acts = acting.map(s => loadSub<ActDecision>(dir, turn, 'act', s));
+    const actMissing = acting.filter((_, i) => acts[i] === undefined);
+    if (actMissing.length > 0) return { game, phase: 'act', pending: actMissing, expected: acting };
+    const candidates = await game.resolve(acting.map((seat, i) => ({ seat, decision: acts[i] ?? null })));
+
+    if (candidates.length > 0) {
+      const early = candidates.map(s => loadSub<EarlyProtectionDecision>(dir, turn, 'early', s));
+      const earlyMissing = candidates.filter((_, i) => early[i] === undefined);
+      if (earlyMissing.length > 0) return { game, phase: 'early', pending: earlyMissing, expected: candidates };
+      candidates.forEach((s, i) => game.earlyProtection(s, early[i] ?? null));
+    }
+  }
+}
+
+function status(state: State) {
+  const { game } = state;
+  const result = state.phase === 'done' ? game.result() : null;
+  return {
+    game: game.options.gameIndex,
+    turn: game.turn,
+    phase: state.phase,
+    pending: state.pending.map(s => s.index + 1),
+    alive: game.alive().length,
+    done: state.phase === 'done',
+    winner: result ? result.winner ?? '없음' : null
+  };
+}
+
+function rulesText(cfg: Config): string {
+  const notes: string[] = [];
+  if (cfg.variants.includes('log_blocked_reveal')) {
+    notes.push('- 이번 게임의 전체 로그 규칙 변경: 공격이 맞으면 공격자는 "? => 대상"으로 가려진다. 방어나 회피로 막힌 공격만 "공격자 => 대상"으로 공개된다.');
+  }
+  return buildRulesPrompt() + (notes.length ? `\n\n# 이번 게임 규칙 변경\n${notes.join('\n')}` : '');
+}
+
+const PHASE_GUIDE: Record<Exclude<Phase, 'done'>, string> = {
+  chat: `지금은 행동 제출 전 공개 채팅 시간이다. 모든 플레이어가 닉네임과 함께 본다.
+제출 JSON: {"message": "200자 이내. 거짓말, 동맹 제안, 위협 모두 가능. 할 말이 없으면 빈 문자열"}`,
+  act: `이제 이번 턴 기본 행동과 능력 사용을 제출하라.
+제출 JSON: {"action": "ATTACK" | "DEFEND" | "EVADE" | "PASS", "target": 공격할 번호(ATTACK일 때, 자신 제외 생존자), "use_ability": true | false, "ability_targets": [능력 대상 번호들], "ability_input": "능력 추가 입력 (선제 예측: 공격/방어/회피/미행동/능력, 타겟 조작: + 또는 -)", "reason": "이 선택의 이유 한 문장 (비공개)", "memo": "다음 턴의 너에게 남길 비공개 메모, 300자 이내 (의심 가는 번호, 계획 등)"}
+PASS는 미행동이다. 메모는 다음 턴에 그대로 보여 주므로 기억할 것을 꼭 남겨라.`,
+  early: `초반 보호 조건을 만족했다. 선택지를 골라라.
+제출 JSON: {"choice": "heal" | "replace", "ability": "risingAshes" | "annihilation" | "playingDead" (replace일 때: 다시 불타는 잿더미 / 소멸 / 죽은 척), "reason": "이유 한 문장"}
+heal = 체력 5까지 회복 + 다음 턴 운명 교차, replace = 특수형 능력으로 교체`
+};
+
+const CLI = 'node -r ./tools/llm-players/session-preload.cjs build/llm/tools/llm-players/session.js';
+
+function identityText(seat: Seat): string {
+  return `# 너
+너의 닉네임은 "${seat.nickname}"이고, 처음 번호는 ${seat.index + 1}번, 능력은 "${seat.player.ability}"이다. (번호는 능력 효과로 바뀔 수 있다. 지금 번호는 턴 화면의 "▶ 번호"를 보라)
+다른 플레이어의 번호와 능력은 모른다. 매 턴 전체 로그, 공개 채팅, 자기 상태만 볼 수 있다.
+너의 플레이 성향은 "${seat.persona}"이다: ${PERSONAS[seat.persona ?? ''] ?? ''}
+성향을 지키면서도 마지막 생존자가 되기 위해 최선의 판단을 하라.`;
+}
+
+function viewText(cfg: Config, state: State, seat: Seat, includeRules: boolean): string {
+  const { game } = state;
+  const phase = state.phase as Exclude<Phase, 'done'>;
+  const head = includeRules ? `${rulesText(cfg)}\n\n${identityText(seat)}\n\n` : '';
+  const submit = `${CLI} submit --dir ${arg('dir')} --game ${cfg.game} --seat ${seat.index + 1} --turn ${game.turn} --phase ${phase} <<'JSON'\n{ ... }\nJSON`;
+  return `${head}${game.view(seat)}\n\n==================================================\n[지금 할 일: Turn ${game.turn} / ${phase}]\n${PHASE_GUIDE[phase]}\n\n제출 명령:\n${submit}`;
+}
+
+// 더 이상 행동할 수 없이 탈락한 자리
+function isOut(state: State, seat: Seat): boolean {
+  return seat.deathTurn !== undefined && !state.game.canAct(seat);
+}
+
+// 이번 단계가 시작된 시각 (마지막으로 쓴 결정 파일 또는 설정 파일)
+function phaseStartedAt(dir: string): number {
+  const files = readdirSync(join(dir, 'decisions')).map(f => join(dir, 'decisions', f));
+  return Math.max(statSync(join(dir, 'config.json')).mtimeMs, ...files.map(f => statSync(f).mtimeMs));
+}
+
+function fillMissing(dir: string, state: State): number[] {
+  for (const s of state.pending) writeFileSync(subFile(dir, state.game.turn, state.phase, s.index + 1), 'null');
+  return state.pending.map(s => s.index + 1);
+}
+
+function sanitize(phase: Phase, raw: any): unknown {
+  if (raw === null) return null;
+  if (typeof raw !== 'object') throw new Error('JSON 객체가 필요합니다');
+  if (phase === 'chat') return { message: String(raw.message ?? '').slice(0, 200) };
+  if (phase === 'early') {
+    if (!['heal', 'replace'].includes(raw.choice)) throw new Error('choice는 heal 또는 replace');
+    if (raw.choice === 'replace' && !['risingAshes', 'annihilation', 'playingDead'].includes(raw.ability)) throw new Error('replace일 때 ability가 필요합니다');
+    return { choice: raw.choice, ability: raw.ability, reason: String(raw.reason ?? '') };
+  }
+  const action = String(raw.action ?? '').toUpperCase();
+  if (!['ATTACK', 'DEFEND', 'EVADE', 'PASS'].includes(action)) throw new Error('action은 ATTACK / DEFEND / EVADE / PASS');
+  const decision: ActDecision = {
+    action: action as ActDecision['action'],
+    use_ability: !!raw.use_ability,
+    reason: String(raw.reason ?? ''),
+    memo: raw.memo === undefined ? undefined : String(raw.memo).slice(0, 400)
+  };
+  if (action === 'ATTACK') {
+    if (!Number.isInteger(Number(raw.target))) throw new Error('ATTACK에는 target 번호가 필요합니다');
+    decision.target = Number(raw.target);
+  }
+  if (Array.isArray(raw.ability_targets)) decision.ability_targets = raw.ability_targets.map(Number).filter(Number.isInteger);
+  if (raw.ability_input) decision.ability_input = String(raw.ability_input);
+  return decision;
+}
+
+function readStdin(): string {
+  try {
+    return readFileSync(0, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+async function main() {
+  const command = process.argv[2];
+  console.log = () => {};
+  console.warn = () => {};
+  const out = (text: string) => process.stdout.write(text.endsWith('\n') ? text : text + '\n');
+  const dir = gameDir();
+
+  if (command === 'init') {
+    if (existsSync(join(dir, 'config.json')) && !process.argv.includes('--force')) throw new Error(`${dir}에 이미 게임이 있습니다 (--force로 덮어쓰기)`);
+    const variants = arg('variants', 'log_blocked_reveal').split(',').filter(Boolean);
+    for (const v of variants) if (!VARIANTS[v]) throw new Error(`알 수 없는 변형: ${v}`);
+    const players = Number(arg('players', '10'));
+    const names = Object.keys(PERSONAS);
+    const cfg: Config = {
+      game: Number(arg('game')), players, maxTurns: Number(arg('max-turns', '30')), variants,
+      model: arg('model', 'opus'),
+      personas: Array.from({ length: players }, (_, i) => names[i % names.length])
+    };
+    mkdirSync(join(dir, 'decisions'), { recursive: true });
+    writeFileSync(join(dir, 'config.json'), JSON.stringify(cfg, null, 2));
+    const state = await replay(dir);
+    out(JSON.stringify({ ...status(state), seats: state.game.seats.map(s => ({ seat: s.index + 1, nickname: s.nickname, persona: s.persona, ability: s.ability })) }));
+    return;
+  }
+
+  const cfg = loadConfig(dir);
+  const state = await replay(dir);
+
+  if (command === 'view') {
+    const seatNo = Number(arg('seat'));
+    const seat = state.game.seats[seatNo - 1];
+    if (!seat) throw new Error(`자리 ${seatNo} 없음`);
+    if (state.phase === 'done') return out(`게임이 끝났다. 우승: ${state.game.result().winner ?? '없음'}`);
+    if (!state.expected.includes(seat)) return out(`지금(Turn ${state.game.turn} / ${state.phase})은 너의 차례가 아니다. 제출할 것이 없다.`);
+    if (!state.pending.includes(seat)) return out(`Turn ${state.game.turn} / ${state.phase} 결정을 이미 제출했다.`);
+    return out(viewText(cfg, state, seat, !process.argv.includes('--brief')));
+  }
+
+  if (command === 'submit') {
+    const seatNo = Number(arg('seat'));
+    const turn = Number(arg('turn'));
+    const phase = arg('phase') as Phase;
+    const seat = state.game.seats[seatNo - 1];
+    if (!seat) throw new Error(`자리 ${seatNo} 없음`);
+    if (state.phase !== phase || state.game.turn !== turn) throw new Error(`지금은 Turn ${state.game.turn} / ${state.phase} 단계다 (제출: Turn ${turn} / ${phase})`);
+    if (!state.pending.includes(seat)) throw new Error('이 단계에 제출할 자리가 아니거나 이미 제출했다');
+    const decision = sanitize(phase, JSON.parse(readStdin()));
+    writeFileSync(subFile(dir, turn, phase, seatNo), JSON.stringify(decision));
+    state.game.dispose();
+    return out(JSON.stringify({ submitted: true, ...status(await replay(dir)) }));
+  }
+
+  if (command === 'status') {
+    if (process.argv.includes('--fill-missing') && state.phase !== 'done') {
+      const filled = fillMissing(dir, state);
+      state.game.dispose();
+      return out(JSON.stringify({ filled, ...status(await replay(dir)) }));
+    }
+    return out(JSON.stringify(status(state)));
+  }
+
+  if (command === 'rules') {
+    const seat = state.game.seats[Number(arg('seat')) - 1];
+    if (!seat) throw new Error('자리 없음');
+    return out(`${rulesText(cfg)}\n\n${identityText(seat)}`);
+  }
+
+  // 내 차례가 올 때까지 기다렸다가 화면을 보여 줌 (최대 --timeout초, 기본 100초)
+  // 한 단계가 --stall분(기본 15분) 넘게 멈춰 있으면 제출하지 않은 자리를 무응답으로 처리하고 진행한다.
+  if (command === 'wait') {
+    const seat = state.game.seats[Number(arg('seat')) - 1];
+    if (!seat) throw new Error('자리 없음');
+    const deadline = Date.now() + Number(arg('timeout', '100')) * 1000;
+    const stallMs = Number(arg('stall', '15')) * 60_000;
+    let current = state;
+    for (;;) {
+      const me = current.game.seats[seat.index];
+      if (current.phase === 'done') {
+        const result = current.game.result();
+        const mine = result.players[seat.index];
+        return out(`GAME_OVER 게임이 끝났다. 우승: ${result.winner ?? '없음'}. 너의 순위 점수: ${mine.rank.toFixed(2)} (1 = 우승). 이제 종료하라.`);
+      }
+      if (isOut(current, me) && !current.expected.includes(me)) {
+        return out(`ELIMINATED 너는 Turn ${me.deathTurn}에 탈락했다. 더 할 일이 없다. 이제 종료하라.`);
+      }
+      if (current.pending.includes(me)) return out(viewText(cfg, current, me, process.argv.includes('--rules')));
+      if (Date.now() - phaseStartedAt(dir) > stallMs) fillMissing(dir, current);
+      if (Date.now() > deadline) return out(`WAITING 아직 다른 플레이어를 기다리는 중이다 (Turn ${current.game.turn} / ${current.phase}). 같은 wait 명령을 다시 실행하라.`);
+      current.game.dispose();
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      current = await replay(dir);
+    }
+  }
+
+  if (command === 'report') {
+    const result = state.game.result();
+    writeFileSync(join(dir, `game-${cfg.game}.json`), JSON.stringify({ ...result, config: cfg, finished: state.phase === 'done' }, null, 2));
+    writeFileSync(join(dir, `game-${cfg.game}.md`), markdown(result));
+    return out(JSON.stringify(status(state)));
+  }
+
+  throw new Error(`알 수 없는 명령: ${command}`);
+}
+
+(globalThis as any).window = (globalThis as any).window ?? {};
+main().catch(error => { process.stderr.write(`오류: ${error?.message ?? error}\n`); process.exit(1); });
