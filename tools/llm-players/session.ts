@@ -134,6 +134,9 @@ function rulesText(cfg: Config): string {
   if (v.includes('log_anonymous')) {
     notes.push('- 이번 게임의 전체 로그 규칙 변경: 모든 공격의 공격자가 가려진다 ("? => 대상"). 막힌 공격도 마찬가지다.');
   }
+  if (v.includes('doom_cap2')) {
+    notes.push('- 끝의 파멸 변경: 한 번에 소모하는 파멸의 징조는 최대 2다 (추가 타겟 최대 2, 가하는 피해 최대 +2, 회복 1).');
+  }
   return buildRulesPrompt() + (notes.length ? `\n\n# 이번 게임 규칙 변경\n${notes.join('\n')}` : '');
 }
 

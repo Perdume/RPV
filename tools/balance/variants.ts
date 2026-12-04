@@ -130,6 +130,22 @@ export const VARIANTS: Record<string, { description: string; apply: Patch }> = {
   }
 };
 
+// 끝의 파멸: 징조 상한 2 (5턴 패스 후 6명 동시 즉사 방지)
+VARIANTS.doom_cap2 = {
+  description: '끝의 파멸: 소모하는 파멸의 징조 최대 2 (추가 타겟 최대 2, 피해 +2)',
+  apply: () => {
+    const original = EndOfDestruction.prototype.activate;
+    EndOfDestruction.prototype.activate = async function (this: any, ctx: TurnContext, use: AbilityUse) {
+      const doom = ctx.statusEffects.getStacks(use.user.id, 'doom_sign');
+      if (doom > 2) {
+        ctx.statusEffects.removeStatusEffect(use.user.id, 'doom_sign');
+        ctx.applyStatus(null, use.user, 'doom_sign', 2);
+      }
+      return original.call(this, ctx, use);
+    };
+  }
+};
+
 // 대조군: 능력 효과 없이 같은 행동 패턴만 (봇 정책의 영향 분리)
 VARIANTS.liveToDie_noop = {
   description: '살고자: 효과 없음 (대조군)',
