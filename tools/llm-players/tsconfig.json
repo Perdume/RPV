@@ -1,0 +1,5 @@
+{
+  "extends": "../balance/tsconfig.json",
+  "compilerOptions": { "outDir": "../../build/llm" },
+  "files": ["run.ts", "../../src/types/global.d.ts", "../../src/types/electron.d.ts"]
+}

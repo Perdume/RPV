@@ -8,6 +8,8 @@ import { MultipleStrike } from '../../src/abilities/MultipleStrike';
 import { EndOfDestruction } from '../../src/abilities/EndOfDestruction';
 import { Player, PlayerStatus } from '../../src/types/game.types';
 import { TurnContext, AbilityUse } from '../../src/engine/TurnContext';
+import { TurnProcessor } from '../../src/utils/turnProcessor';
+import { simOptions } from './simulate';
 
 type Patch = () => void;
 
@@ -189,6 +191,138 @@ VARIANTS.discord_passive3 = {
     };
   }
 };
+
+// ===== 공개 로그 규칙 변형 =====
+const ATTACK_LINE = /^("?)(\d+)("?) => (\d+)$/;
+
+function patchPublicLog(transform: (ctx: TurnContext, lines: string[]) => string[]): void {
+  const original = TurnContext.prototype.buildPublicLog;
+  TurnContext.prototype.buildPublicLog = function (this: TurnContext, participants: Player[]) {
+    return transform(this, original.call(this, participants));
+  };
+}
+
+// 공격 줄에서 공격자를 지움 (keep이 true인 줄은 그대로)
+function hideAttackers(lines: string[], keep: (attacker: number, target: number) => boolean = () => false): string[] {
+  return lines.map(line => {
+    const m = line.match(ATTACK_LINE);
+    if (!m || keep(Number(m[2]), Number(m[4]))) return line;
+    return `? => ${m[4]}`;
+  });
+}
+
+VARIANTS.log_hidden_private = {
+  description: '로그: 공격자 비공개 (? => 대상), 피격자에게만 공격자 통보',
+  apply: () => {
+    simOptions.privateAttackNotice = true;
+    patchPublicLog((ctx, lines) => hideAttackers(lines));
+  }
+};
+VARIANTS.log_hidden = {
+  description: '로그: 공격자 완전 비공개 (피격자도 모름)',
+  apply: () => {
+    simOptions.privateAttackNotice = false;
+    patchPublicLog((ctx, lines) => hideAttackers(lines));
+  }
+};
+VARIANTS.log_unpaired = {
+  description: '로그: 공격한 번호와 공격받은 번호를 따로 나열 (짝 비공개)',
+  apply: () => {
+    simOptions.privateAttackNotice = false;
+    patchPublicLog((ctx, lines) => {
+      const attackers: string[] = [];
+      const targets: string[] = [];
+      const rest: string[] = [];
+      for (const line of lines) {
+        const m = line.match(ATTACK_LINE);
+        if (!m) { rest.push(line); continue; }
+        attackers.push(`${m[1]}${m[2]}${m[3]} => ?`);
+        targets.push(`? => ${m[4]}`);
+      }
+      return [...rest, ...[...new Set(attackers)].sort(), ...targets.sort()];
+    });
+  }
+};
+VARIANTS.log_blocked_reveal = {
+  description: '로그: 맞힌 공격은 공격자 비공개, 방어 / 회피로 막힌 공격만 공격자 공개',
+  apply: () => {
+    simOptions.privateAttackNotice = false;
+    patchPublicLog((ctx, lines) => hideAttackers(lines, (a, b) =>
+      ctx.attacks.some(x => x.attacker.id === a && x.target.id === b && (x.outcome === 'defended' || x.outcome === 'evaded'))));
+  }
+};
+
+// ===== 데스존 규칙 변형 =====
+function patchDeathZone(isZoneTurn: (turn: number) => boolean, extra?: (self: any, turn: number, player: Player) => number): void {
+  (TurnProcessor.prototype as any).applyDeathZone = function (this: any, turnNumber: number, logs: string[]) {
+    if (!isZoneTurn(turnNumber)) return;
+    for (const player of this.gameState.players as Player[]) {
+      if (player.status === PlayerStatus.DEAD) continue;
+      const amount = 1 + (extra ? extra(this, turnNumber, player) : 0);
+      player.maxHp = Math.max(0, player.maxHp - amount);
+      player.hp = Math.min(player.hp, player.maxHp);
+    }
+    logs.push(`[데스존] ${turnNumber}턴 종료`);
+  };
+}
+
+// 플레이어별 마지막 공격 턴 기록
+const lastAttackTurn = new WeakMap<Player, number>();
+function trackAttacks(): void {
+  const original = (TurnProcessor.prototype as any).buildBasicAttacks;
+  (TurnProcessor.prototype as any).buildBasicAttacks = function (this: any, ctx: TurnContext) {
+    original.call(this, ctx);
+    for (const attack of ctx.attacks) if (!attack.extra) lastAttackTurn.set(attack.attacker, ctx.turn);
+  };
+}
+
+VARIANTS.dz_every3 = {
+  description: '데스존: 5턴부터 3턴마다',
+  apply: () => patchDeathZone(t => t >= 5 && (t - 5) % 3 === 0)
+};
+VARIANTS.dz_accel = {
+  description: '데스존: 10턴까지 5턴마다, 이후 2턴마다',
+  apply: () => patchDeathZone(t => (t <= 10 ? t % 5 === 0 : t % 2 === 0))
+};
+VARIANTS.dz_idle = {
+  description: '데스존: 5턴마다, 최근 5턴 동안 공격하지 않은 플레이어는 최대 체력 1 추가 감소',
+  apply: () => {
+    trackAttacks();
+    patchDeathZone(t => t % 5 === 0, (self, turn, player) => ((lastAttackTurn.get(player) ?? 0) <= turn - 5 ? 1 : 0));
+  }
+};
+VARIANTS.dz_idle3 = {
+  description: '데스존: 5턴마다 + 매 턴, 연속 3턴 공격하지 않은 플레이어는 균열 1',
+  apply: () => {
+    trackAttacks();
+    const original = (TurnProcessor.prototype as any).applyDeathZone;
+    (TurnProcessor.prototype as any).applyDeathZone = function (this: any, turnNumber: number, logs: string[]) {
+      original.call(this, turnNumber, logs);
+      for (const player of this.gameState.players as Player[]) {
+        if (player.status === PlayerStatus.DEAD || turnNumber < 3) continue;
+        if ((lastAttackTurn.get(player) ?? 0) <= turnNumber - 3) this.statusEffectManager.applyStatusEffect(player.id, 'crack', 3, 1);
+      }
+    };
+  }
+};
+
+// 연속 N턴 공격하지 않은 플레이어는 턴 종료시 균열 1 (N = 4, 5)
+for (const n of [4, 5]) {
+  VARIANTS[`dz_idle${n}`] = {
+    description: `관망 균열: 연속 ${n}턴 공격하지 않은 플레이어는 턴 종료시 균열 1`,
+    apply: () => {
+      trackAttacks();
+      const original = (TurnProcessor.prototype as any).applyDeathZone;
+      (TurnProcessor.prototype as any).applyDeathZone = function (this: any, turnNumber: number, logs: string[]) {
+        original.call(this, turnNumber, logs);
+        for (const player of this.gameState.players as Player[]) {
+          if (player.status === PlayerStatus.DEAD || turnNumber < n) continue;
+          if ((lastAttackTurn.get(player) ?? 0) <= turnNumber - n) this.statusEffectManager.applyStatusEffect(player.id, 'crack', 3, 1);
+        }
+      };
+    }
+  };
+}
 
 export function applyVariants(names: string[]): void {
   for (const name of names) {

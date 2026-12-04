@@ -13,7 +13,9 @@
     "start": "concurrently \"npm run dev\" \"npm run electron:dev\"",
     "electron": "electron .",
     "electron-dev": "concurrently \"npm start\" \"wait-on http://localhost:3000 && electron .\"",
-    "balance": "tsc -p tools/balance/tsconfig.json && node -r ./tools/balance/preload.cjs build/balance/tools/balance/run.js"
+    "balance": "tsc -p tools/balance/tsconfig.json && node -r ./tools/balance/preload.cjs build/balance/tools/balance/run.js",
+    "llm-sim": "tsc -p tools/llm-players/tsconfig.json && node -r ./tools/balance/preload.cjs build/llm/tools/llm-players/run.js",
+    "balance:rules": "tsc -p tools/balance/tsconfig.json && node -r ./tools/balance/preload.cjs build/balance/tools/balance/rules.js"
   },
   "keywords": [
     "game",
@@ -26,13 +28,14 @@
     "@emotion/react": "^11.11.4",
     "@emotion/styled": "^11.11.0",
     "@mui/material": "^5.15.12",
+    "electron": "^28.0.0",
     "electron-store": "^8.2.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
-    "styled-components": "^6.1.8",
-    "electron": "^28.0.0"
+    "styled-components": "^6.1.8"
   },
   "devDependencies": {
+    "@anthropic-ai/sdk": "^1.17.0",
     "@types/jest": "^29.5.14",
     "@types/node": "^18.19.0",
     "@types/react": "^18.2.66",

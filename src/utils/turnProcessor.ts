@@ -611,7 +611,8 @@ export class TurnProcessor {
       players: this.gameState.players,
       isDeathZone,
       earlyProtectionCandidates,
-      publicLog
+      publicLog,
+      attacks: ctx.attacks.map(a => ({ attacker: a.attacker.id, target: a.target.id, outcome: a.outcome, extra: a.extra }))
     };
   }
 
