@@ -16,7 +16,7 @@ export const RANDOM_POOL = [
   'targetManipulation', 'suppressedFreedom', 'alzheimer', 'unseeable', 'willLoss',
   'none'
 ];
-const SPECIAL_POOL = ['risingAshes', 'annihilation', 'playingDead'];
+export const SPECIAL_POOL = ['risingAshes', 'annihilation', 'playingDead'];
 const MAX_TURNS = 60;
 const REJECTION_MARKERS = ['사용 조건', '봉인되어', '남은 능력', '사용할 수 없습니다', '패시브 능력'];
 
@@ -37,7 +37,7 @@ export const PROFILES: Record<string, Profile> = {
 };
 
 // 재현 가능한 난수
-function mulberry32(seed: number): () => number {
+export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
     a = (a + 0x6d2b79f5) >>> 0;
@@ -48,7 +48,7 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-function createPlayer(id: number): Player {
+export function createPlayer(id: number): Player {
   return {
     id, name: `P${id}`, hp: 7, maxHp: 7, defenseGauge: 3, maxDefenseGauge: 3, evadeCount: 0,
     abilityId: '', status: PlayerStatus.ALIVE, statusEffects: [], isPerfectGuard: false, defense: 0,
@@ -59,7 +59,7 @@ function createPlayer(id: number): Player {
   };
 }
 
-function createGameState(players: Player[]): GameState {
+export function createGameState(players: Player[]): GameState {
   return {
     players, currentTurn: 0, logs: [], isDeathZone: false, turn: 0, survivors: [], deathZone: false,
     currentSession: 'sim', statusEffects: new Map(), customGameFlags: new Map(), delayedEffects: [], gameHistory: []
